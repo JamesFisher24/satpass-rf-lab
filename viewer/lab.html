@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RF &amp; Wave Sandbox — SatPass RF Lab</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" style="background:#a78bfa;box-shadow:0 0 10px #a78bfa"></span>
+        <div>
+          <h1>RF &amp; Wave Sandbox</h1>
+          <div class="brand-sub">137.9 MHz · λ = 7.13 ft · Local Plane-Wave Lab</div>
+        </div>
+      </div>
+
+      <nav class="nav-switch" aria-label="Workspace pages">
+        <a class="nav-pill" href="./">← Pass Analyzer</a>
+        <a class="nav-pill active" href="lab.html">RF Lab</a>
+      </nav>
+
+      <div class="toolbar-group" aria-label="Camera presets">
+        <span class="group-label">Cam</span>
+        <button class="btn-chip active" data-cam="side" title="Key: 1">Side Wave</button>
+        <button class="btn-chip" data-cam="overview" title="Key: 2">Overview</button>
+        <button class="btn-chip" data-cam="top" title="Key: 3">Top</button>
+        <button class="btn-chip" data-cam="close" title="Key: 4">Antenna</button>
+      </div>
+
+      <div class="toolbar-group" aria-label="Layer toggles">
+        <button class="btn-toggle on" data-layer="pattern">RF Lobe</button>
+        <button class="btn-toggle on" data-layer="waves">Waves</button>
+        <button class="btn-toggle on" data-layer="bounce">Bounce</button>
+        <button class="btn-toggle" id="freeSpaceBtn" title="Toggle Free Space (no ground, full 3D sphere lobe)">Free Space</button>
+        <button class="btn-toggle on" data-layer="pipeRf">Pipe RF</button>
+        <button class="btn-toggle" data-layer="ghosts">Fig-8 Ghosts</button>
+      </div>
+
+      <div class="utility-group">
+        <button class="btn-mini" id="sweepBtn" title="Sweep Elevation 3° → 89°">↻ Sweep El</button>
+        <button class="btn-icon" id="pauseRfBtn" title="Pause / Resume Wave Animation (Space)">⏸</button>
+        <button class="btn-icon" id="snapshotBtn" title="Export 3D PNG Snapshot">📷</button>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace" id="workspace">
+      <section class="viewport-col">
+        <div class="viewport-wrap" id="viewportWrap">
+          <canvas id="sceneCanvas"></canvas>
+
+          <div class="hud-stats">
+            <div class="hs-row"><span>Wave</span><b id="hudWave">RHCP</b></div>
+            <div class="hs-row"><span>Antenna</span><b id="hudAnt">Turnstile</b></div>
+            <div class="hs-row"><span>Look Angle</span><b id="hudLook">Az 100° · El 21°</b></div>
+            <div class="hs-row"><span>Path ΔL</span><b id="hudDL">—</b></div>
+            <div class="hs-row"><span>Interference</span><b id="hudInt">—</b></div>
+          </div>
+
+          <div class="hud-legend">
+            <div class="legend-title">Lobe Gain</div>
+            <div class="legend-bar"></div>
+            <div class="legend-ticks"><span>Low</span><span>Mid</span><span>Peak</span></div>
+          </div>
+
+          <div class="hud-hint">Drag: Orbit · Scroll: Zoom · Space: Pause RF · 1–4: Camera</div>
+        </div>
+      </section>
+
+      <!-- Right Laboratory Dock -->
+      <aside class="dock" id="dock">
+        <!-- Live Receiver & Mismatch Meter -->
+        <section class="card">
+          <div class="card-head">
+            <h2>Live Receiver &amp; Mismatch Meter</h2>
+            <span class="rms-pill" id="rxPolTag">RHCP → RHCP</span>
+          </div>
+          <div class="rx-meter">
+            <div class="rx-bar-track"><div class="rx-bar-fill" id="rxBarFill"></div></div>
+          </div>
+          <div class="rx-grid">
+            <div><span>Total Sig</span><b id="rxTotal">—</b></div>
+            <div><span>Pol Loss</span><b id="rxPolLoss">—</b></div>
+            <div><span>Bounce Δ</span><b id="rxBounce">—</b></div>
+            <div><span>Extra ΔL</span><b id="rxDL">—</b></div>
+          </div>
+        </section>
+
+        <!-- 2 Mode Tabs -->
+        <div class="dock-tabs">
+          <button class="dock-tab active" data-dock="controls">Controls</button>
+          <button class="dock-tab" data-dock="experiments">Experiments</button>
+        </div>
+
+        <!-- Mode A: Wave + Antenna Controls -->
+        <div class="dock-pane" id="paneControls">
+          <section class="card">
+            <div class="control-grid">
+              <label class="ctrl-select">
+                <span>Incoming Wave</span>
+                <select id="ctrlWave">
+                  <option value="rhcp" selected>RHCP (Satellite)</option>
+                  <option value="lhcp">LHCP (Reversed)</option>
+                  <option value="horizontal">Horizontal Linear</option>
+                  <option value="vertical">Vertical Linear</option>
+                  <option value="linear_45">45° Tilted Linear</option>
+                </select>
+              </label>
+              <label class="ctrl-select">
+                <span>Antenna Type</span>
+                <select id="ctrlAntType">
+                  <option value="turnstile" selected>Crossed Turnstile</option>
+                  <option value="h_dipole">Horizontal Dipole</option>
+                  <option value="v_dipole">Vertical Dipole</option>
+                  <option value="v_dipole_120">120° V-Dipole</option>
+                  <option value="qfh">QFH (Helix)</option>
+                </select>
+              </label>
+              <label class="ctrl">
+                <span>Elevation <b id="lblEl">20.8°</b></span>
+                <input type="range" id="ctrlEl" min="2" max="89" step="0.2" value="20.8" />
+              </label>
+              <label class="ctrl">
+                <span>Azimuth <b id="lblAz">100°</b></span>
+                <input type="range" id="ctrlAz" min="0" max="359" step="1" value="100" />
+              </label>
+              <label class="ctrl">
+                <span>Height AGL <b id="lblH">10.0 ft</b></span>
+                <input type="range" id="ctrlH" min="2" max="35" step="0.5" value="10" />
+              </label>
+              <label class="ctrl-select">
+                <span>Ground Surface</span>
+                <select id="ctrlGround">
+                  <option value="winter_soil" selected>Winter Soil (ε=13)</option>
+                  <option value="dry_soil">Dry Soil (ε=5)</option>
+                  <option value="wet_soil">Wet Soil (ε=25)</option>
+                  <option value="pec">Ideal PEC Metal</option>
+                  <option value="free_space">Free Space (None)</option>
+                </select>
+              </label>
+              <label class="ctrl">
+                <span>Ant Rotation <b id="lblRot">158°</b></span>
+                <input type="range" id="ctrlRot" min="0" max="359" step="1" value="158" />
+              </label>
+              <label class="ctrl-select" id="reflWrap">
+                <span>Reflector</span>
+                <select id="ctrlRefl">
+                  <option value="none" selected>None (ground bounce)</option>
+                  <option value="quarter_wave">λ/4 Reflector (21.4 in)</option>
+                </select>
+              </label>
+            </div>
+
+            <!-- Turnstile-only phasing controls -->
+            <div id="turnstileExtras" style="margin-top:7px">
+              <div class="control-grid">
+                <label class="ctrl">
+                  <span>Phasing δ <b id="lblPhase">+90°</b></span>
+                  <input type="range" id="ctrlPhase" min="-180" max="180" step="1" value="90" />
+                </label>
+                <label class="ctrl">
+                  <span>Dipole Bal α <b id="lblBal">100%</b></span>
+                  <input type="range" id="ctrlBal" min="0" max="100" step="1" value="100" />
+                </label>
+              </div>
+              <details style="margin-top:6px">
+                <summary style="cursor:pointer;font-size:10.5px;color:#bae6fd">Coax Phasing Stub Calculator</summary>
+                <div class="coax-row" style="margin-top:5px">
+                  <select id="coaxPreset">
+                    <option value="0.66" selected>RG-58 / 174 (VF 0.66)</option>
+                    <option value="0.82">RG-6 Foam (VF 0.82)</option>
+                    <option value="0.84">LMR-240 (VF 0.84)</option>
+                    <option value="custom">Custom VF</option>
+                  </select>
+                  <input type="number" id="coaxVf" value="0.66" min="0.3" max="1.0" step="0.01" style="width:56px" />
+                </div>
+                <label class="ctrl" style="margin-top:5px">
+                  <span>Stub Length <b id="lblStub">14.1 in</b></span>
+                  <input type="range" id="coaxLen" min="0" max="36" step="0.1" value="14.1" />
+                </label>
+                <div class="coax-foot">
+                  <label><input type="checkbox" id="coaxInv" /> Swap +180°</label>
+                  <span id="coaxOut" style="font-family:var(--mono);font-size:10px">λ/4 = 14.1" → +90°</span>
+                </div>
+              </details>
+            </div>
+          </section>
+        </div>
+
+        <!-- Mode B: Guided Experiments -->
+        <div class="dock-pane hidden" id="paneExperiments">
+          <section class="card">
+            <div class="card-head">
+              <h2>Guided Wave &amp; Antenna Experiments</h2>
+              <span class="card-meta">1-click</span>
+            </div>
+            <div class="demo-grid">
+              <button type="button" class="btn-mini demo-btn" data-exp="corkscrew">1. RHCP Corkscrew Bounce</button>
+              <button type="button" class="btn-mini demo-btn" data-exp="crosspol">2. RHCP vs LHCP Rejection</button>
+              <button type="button" class="btn-mini demo-btn" data-exp="compare">3. Turnstile vs V-Dip vs QFH</button>
+              <button type="button" class="btn-mini demo-btn" data-exp="vdipole">4. V-Dipole Zenith Null</button>
+              <button type="button" class="btn-mini demo-btn" data-exp="phasing">5. In-Phase δ=0° (Bowtie)</button>
+              <button type="button" class="btn-mini demo-btn" data-exp="reflector">6. 10 ft Nulls vs λ/4 Refl</button>
+            </div>
+            <div class="learn-explain" id="expExplain">
+              Click any experiment to configure the wave, antenna, height, and camera — watch how RHCP flips to LHCP on ground bounce!
+            </div>
+          </section>
+        </div>
+
+        <!-- Always-Visible 2D Lab Scopes -->
+        <section class="card chart-card">
+          <div class="tab-bar">
+            <button class="tab-btn active" data-scope="pol">Polarization</button>
+            <button class="tab-btn" id="tabElCut" data-scope="elCut">El Cut (0–90°)</button>
+            <button class="tab-btn" data-scope="azCut">Az Cut (360°)</button>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="scopeCanvas" class="lab-canvas"></canvas>
+          </div>
+          <div class="cmp-row" id="cmpRow">
+            <label><input type="checkbox" data-cmp="turnstile" checked /> <i class="cmp-dot" style="background:#38bdf8"></i>Turnstile</label>
+            <label><input type="checkbox" data-cmp="v_dipole_120" /> <i class="cmp-dot" style="background:#34d399"></i>120° V</label>
+            <label><input type="checkbox" data-cmp="qfh" /> <i class="cmp-dot" style="background:#fbbf24"></i>QFH</label>
+            <label><input type="checkbox" data-cmp="h_dipole" /> <i class="cmp-dot" style="background:#fb923c"></i>H-Dip</label>
+            <label><input type="checkbox" data-cmp="v_dipole" /> <i class="cmp-dot" style="background:#a78bfa"></i>V-Dip</label>
+          </div>
+          <div class="chart-foot" id="scopeFoot">Live incoming wave vs antenna polarization &amp; direct+reflected voltage sum.</div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script type="module" src="lab.js"></script>
+</body>
+</html>

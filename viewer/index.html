@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SatPass RF Lab</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Decluttered Single-Row Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>SatPass RF Lab</h1>
+          <div class="brand-sub" id="siteSubtitle">Loading site geometry…</div>
+        </div>
+      </div>
+
+      <nav class="nav-switch" aria-label="Workspace pages">
+        <a class="nav-pill active" href="./">Pass Analyzer</a>
+        <a class="nav-pill" href="lab.html">RF Lab →</a>
+      </nav>
+
+      <div class="toolbar-group" aria-label="Camera presets">
+        <span class="group-label">Cam</span>
+        <button class="btn-chip active" data-cam="overview" title="Key: 1">Overview</button>
+        <button class="btn-chip" data-cam="shed" title="Key: 2">Shed</button>
+        <button class="btn-chip" data-cam="top" title="Key: 3">Top</button>
+        <button class="btn-chip" data-cam="nne" title="Key: 4">NNE</button>
+        <button class="btn-chip" data-cam="follow" title="Key: 5">Follow</button>
+      </div>
+
+      <div class="toolbar-group" aria-label="Core layers">
+        <button class="btn-toggle on" data-layer="buildings">Buildings</button>
+        <button class="btn-toggle on" data-layer="trees">Trees</button>
+        <button class="btn-toggle on" data-layer="pattern">RF Lobe</button>
+        <button class="btn-toggle" data-layer="heatmap">Heatmap</button>
+        <div class="popover-wrap">
+          <button class="btn-chip" id="moreLayersBtn">Layers ▾</button>
+          <div class="popover hidden" id="moreLayersMenu">
+            <label class="pop-item"><input type="checkbox" data-layer-chk="overhead" /> Overhead Shed Canopy</label>
+            <label class="pop-item"><input type="checkbox" data-layer-chk="horizon" /> Horizon Curtain (360°)</label>
+            <label class="pop-item"><input type="checkbox" data-layer-chk="bounce" /> Specular Bounce Ray</label>
+            <label class="pop-item"><input type="checkbox" data-layer-chk="fresnel" checked /> 0.6× Fresnel Cone</label>
+            <label class="pop-item"><input type="checkbox" data-layer-chk="hitMarker" checked /> Exact Hit Marker</label>
+            <label class="pop-item"><input type="checkbox" data-layer-chk="passes" checked /> Pass Arcs</label>
+          </div>
+        </div>
+      </div>
+
+      <div class="utility-group">
+        <button class="btn-icon" id="snapshotBtn" title="Export 3D PNG Snapshot">📷</button>
+        <button class="btn-icon" id="shortcutsBtn" title="Keyboard Shortcuts (?)">?</button>
+        <button class="btn-icon" id="collapseDockBtn" title="Toggle Fullscreen 3D (F)">⇥</button>
+        <button class="btn-primary" id="openAnalyzeBtn">+ Pass</button>
+      </div>
+    </header>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace" id="workspace">
+      <!-- Left: 3D Viewport + Timeline Scrubber -->
+      <section class="viewport-col">
+        <div class="viewport-wrap" id="viewportWrap">
+          <canvas id="sceneCanvas"></canvas>
+
+          <!-- Top-Right Glass Telemetry HUD -->
+          <div class="hud-stats" id="hudStats">
+            <div class="hs-row"><span>RelGain</span><b id="hudGain">—</b></div>
+            <div class="hs-row"><span>Model</span><b id="hudModel">—</b></div>
+            <div class="hs-row"><span>Residual</span><b id="hudResid">—</b></div>
+            <div class="hs-row"><span>Bounce</span><b id="hudBounce">—</b></div>
+            <div class="hs-row"><span>LOS Hit</span><b id="hudHit">—</b></div>
+          </div>
+
+          <!-- Floating Building Tooltip -->
+          <div class="hud-tooltip hidden" id="bldgTooltip"></div>
+
+          <!-- Color Legend -->
+          <div class="hud-legend">
+            <div class="legend-title">RelGain (dB)</div>
+            <div class="legend-bar"></div>
+            <div class="legend-ticks">
+              <span>0</span><span>6</span><span>12</span><span>18+</span>
+            </div>
+          </div>
+
+          <div class="hud-hint">Drag: Orbit · Click Bldg: Info · Space: Play · ←/→: Scrub · F: Dock</div>
+        </div>
+
+        <!-- Bottom Scrubber Bar -->
+        <div class="scrubber-bar">
+          <div class="play-controls">
+            <button class="btn-icon" id="playBtn" title="Play / Pause (Space)">▶</button>
+            <select id="speedSelect" title="Playback speed">
+              <option value="1">1×</option>
+              <option value="5">5×</option>
+              <option value="15" selected>15×</option>
+              <option value="30">30×</option>
+            </select>
+          </div>
+
+          <div class="scrub-track">
+            <input type="range" id="timeSlider" min="0" max="586" value="318" step="1" />
+            <div class="scrub-labels">
+              <span id="scrubSec">t = 0 s</span>
+              <span id="scrubUtc">—</span>
+            </div>
+          </div>
+
+          <div class="telem-strip">
+            <div class="telem-cell"><span>Az</span><strong id="telAz">—</strong></div>
+            <div class="telem-cell"><span>El</span><strong id="telEl">—</strong></div>
+            <div class="telem-cell"><span>Range</span><strong id="telRange">—</strong></div>
+            <div class="telem-cell"><span>SNR</span><strong id="telSnr">—</strong></div>
+            <div class="telem-cell"><span>Status</span><strong class="badge" id="telStatus">—</strong></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Unified 2-Mode Dock + Always-Visible Chart Deck -->
+      <aside class="dock" id="dock">
+        <div class="dock-tabs">
+          <button class="dock-tab active" data-dock="passes">Passes &amp; Predict</button>
+          <button class="dock-tab" data-dock="tuning">Tuning Lab &amp; Fit</button>
+        </div>
+
+        <!-- Mode A: Passes, A/B Compare, Upcoming Pass Predictor -->
+        <div class="dock-pane" id="panePasses">
+          <section class="card">
+            <div class="card-head">
+              <h2>Loaded Passes</h2>
+              <span class="card-meta" id="passCount">0</span>
+            </div>
+            <div id="passList" class="pass-list"></div>
+          </section>
+
+          <section class="card" id="abCard">
+            <div class="card-head">
+              <h2>A/B Pass Compare</h2>
+              <span class="card-meta" id="abSummary">Need 2+ passes</span>
+            </div>
+            <div id="abBody" class="ab-body muted-sm">
+              Load a second pass (e.g., rotated 90° or with λ/4 reflector) to see automatic Δ Gain at matched elevations.
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Upcoming Pass Predictor</h2>
+              <span class="card-meta">72 h</span>
+            </div>
+            <div class="predict-controls">
+              <select id="predictSat">
+                <option value="METEOR-M2-3">METEOR M2-3</option>
+                <option value="METEOR-M2-4">METEOR M2-4</option>
+                <option value="NOAA-15">NOAA 15</option>
+                <option value="NOAA-19">NOAA 19</option>
+              </select>
+              <input type="number" id="predictMinEl" value="20" min="5" max="60" style="width:54px" title="Minimum max elevation (deg)" />
+              <button class="btn-mini accent" id="predictBtn">Predict</button>
+            </div>
+            <div id="predictList" class="predict-list">
+              <div class="muted-sm">Click Predict to preview future passes right in 3D with your current Tuning Lab settings.</div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Mode B: Tuning Lab + Auto-Fit + Link Budget -->
+        <div class="dock-pane hidden" id="paneTuning">
+          <section class="card">
+            <div class="card-head">
+              <h2>Antenna Tuning Lab</h2>
+              <span class="rms-pill" id="modelRms">RMS: — dB</span>
+            </div>
+
+            <div class="preset-row">
+              <button class="btn-mini" id="presetCurrentBtn">Current Shed</button>
+              <button class="btn-mini" id="presetReflectorBtn">+ λ/4 Refl</button>
+              <button class="btn-mini autofit" id="autoFitBtn">✨ Auto-Fit</button>
+            </div>
+
+            <div class="fit-banner hidden" id="fitBanner"></div>
+
+            <div class="control-grid">
+              <label class="ctrl">
+                <span>Height AGL <b id="lblHeight">10.0 ft (1.40 λ)</b></span>
+                <input type="range" id="ctrlHeight" min="2" max="35" step="0.5" value="10" />
+              </label>
+              <label class="ctrl">
+                <span>Phasing δ <b id="lblPhase">+90° (RHCP)</b></span>
+                <input type="range" id="ctrlPhase" min="-180" max="180" step="1" value="90" />
+              </label>
+              <label class="ctrl">
+                <span>Dipole Balance α <b id="lblBalance">100%</b></span>
+                <input type="range" id="ctrlBalance" min="0" max="100" step="1" value="100" />
+              </label>
+              <label class="ctrl">
+                <span>Az Rotation <b id="lblRot">0°</b></span>
+                <input type="range" id="ctrlRot" min="0" max="359" step="1" value="0" />
+              </label>
+              <label class="ctrl-select">
+                <span>Reflector</span>
+                <select id="ctrlReflector">
+                  <option value="none" selected>None (ground bounce)</option>
+                  <option value="quarter_wave">λ/4 Reflector (21.4 in)</option>
+                </select>
+              </label>
+              <label class="ctrl-select">
+                <span>Ground Type</span>
+                <select id="ctrlGround">
+                  <option value="winter_soil" selected>Winter Soil (ε=13)</option>
+                  <option value="dry_soil">Dry Soil (ε=5)</option>
+                  <option value="wet_soil">Wet Soil (ε=25)</option>
+                  <option value="pec">Ideal PEC Metal</option>
+                  <option value="free_space">Free Space (No Ground)</option>
+                </select>
+              </label>
+            </div>
+            <div class="model-note" id="modelNote">—</div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>Link Budget @ t</h2>
+              <span class="card-meta" id="lbTime">—</span>
+            </div>
+            <div class="lb-grid" id="lbGrid">
+              <div><span>Measured SNR</span><b id="lbSnr">—</b></div>
+              <div><span>+ FSPL_rel</span><b id="lbFspl">—</b></div>
+              <div><span>= RelGain</span><b id="lbGain">—</b></div>
+              <div><span>Model Pred</span><b id="lbMod">—</b></div>
+              <div><span>Residual</span><b id="lbRes">—</b></div>
+              <div><span>Tree/Bldg Margin</span><b id="lbMargin">—</b></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Always-Visible Synchronized 2D Charts -->
+        <section class="card chart-card">
+          <div class="tab-bar" role="tablist">
+            <button class="tab-btn active" data-tab="gainEl">Gain vs El</button>
+            <button class="tab-btn" data-tab="snrTime">SNR &amp; Resid</button>
+            <button class="tab-btn" data-tab="spectrum">Spectrum</button>
+            <button class="tab-btn" data-tab="horizon">Horizon</button>
+            <button class="tab-btn" data-tab="polar">Polar</button>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="chartCanvas"></canvas>
+          </div>
+          <div class="chart-foot">Click or drag on charts (or vertically on Waterfall) to scrub the 3D scene.</div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Analyze New .ziq Pass Modal -->
+  <div class="modal-backdrop hidden" id="analyzeModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Analyze New .ziq Baseband Pass</h3>
+        <button class="btn-icon" id="closeAnalyzeBtn">✕</button>
+      </div>
+      <form id="analyzeForm" class="modal-body">
+        <div class="field-row">
+          <label class="field" style="flex:1">
+            <span>.ziq File</span>
+            <select id="ziqSelect" required></select>
+          </label>
+          <label class="field" style="width:110px">
+            <span>Freq (MHz)</span>
+            <input type="number" id="freqInput" step="0.001" value="137.900" required />
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field" style="flex:1">
+            <span>Pass Label (optional)</span>
+            <input type="text" id="passLabelInput" placeholder="e.g., M2-3 Rotated 90°" />
+          </label>
+          <label class="field" style="width:130px">
+            <span>Hardware Tag</span>
+            <select id="passTagInput">
+              <option value="Baseline">Baseline</option>
+              <option value="Rotated 90°">Rotated 90°</option>
+              <option value="λ/4 Reflector">λ/4 Reflector</option>
+              <option value="Outside Shed">Outside Shed</option>
+              <option value="Retuned Pipe">Retuned Pipe</option>
+              <option value="Test">Test</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>Notes (optional)</span>
+          <input type="text" id="passNotesInput" placeholder="Height, coax, weather, SDR gain…" />
+        </label>
+        <div class="field">
+          <div class="field-head">
+            <span>TLE (lines starting with 1 &amp; 2)</span>
+            <div class="tle-fetch">
+              <select id="tleSatSelect">
+                <option value="METEOR-M2-3">METEOR M2-3</option>
+                <option value="METEOR-M2-4">METEOR M2-4</option>
+                <option value="NOAA-15">NOAA 15</option>
+                <option value="NOAA-19">NOAA 19</option>
+              </select>
+              <button type="button" class="btn-mini accent" id="fetchTleBtn">Fetch TLE</button>
+            </div>
+          </div>
+          <textarea id="tleInput" rows="4" placeholder="METEOR M2-3&#10;1 57166U ...&#10;2 57166 ..." required></textarea>
+        </div>
+        <div class="modal-status hidden" id="analyzeStatus"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-mini" id="cancelAnalyzeBtn">Cancel</button>
+          <button type="submit" class="btn-primary" id="submitAnalyzeBtn">Run Doppler Lock &amp; Load</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Pass Modal -->
+  <div class="modal-backdrop hidden" id="editModal">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>Edit Pass</h3>
+        <button class="btn-icon" id="closeEditBtn">✕</button>
+      </div>
+      <form id="editForm" class="modal-body">
+        <input type="hidden" id="editPassId" />
+        <label class="field">
+          <span>Label</span>
+          <input type="text" id="editLabel" required />
+        </label>
+        <label class="field">
+          <span>Hardware Tag</span>
+          <select id="editTag">
+            <option value="Baseline">Baseline</option>
+            <option value="Rotated 90°">Rotated 90°</option>
+            <option value="λ/4 Reflector">λ/4 Reflector</option>
+            <option value="Outside Shed">Outside Shed</option>
+            <option value="Retuned Pipe">Retuned Pipe</option>
+            <option value="Test">Test</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Notes</span>
+          <textarea id="editNotes" rows="3"></textarea>
+        </label>
+        <div class="modal-actions between">
+          <button type="button" class="btn-danger" id="deletePassBtn">Delete Pass</button>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn-mini" id="cancelEditBtn">Cancel</button>
+            <button type="submit" class="btn-primary">Save</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div class="modal-backdrop hidden" id="shortcutsModal">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3>Keyboard Shortcuts</h3>
+        <button class="btn-icon" id="closeShortcutsBtn">✕</button>
+      </div>
+      <div class="modal-body shortcut-list">
+        <div><kbd>Space</kbd> Play / Pause pass</div>
+        <div><kbd>←</kbd> / <kbd>→</kbd> Step ±1 s (<kbd>Shift</kbd> ±10 s)</div>
+        <div><kbd>1</kbd>–<kbd>5</kbd> Camera presets (Overview, Shed, Top, NNE, Follow)</div>
+        <div><kbd>F</kbd> Collapse / Expand right dock</div>
+        <div><kbd>?</kbd> Toggle this help</div>
+        <div><kbd>Esc</kbd> Close modals / tooltip</div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

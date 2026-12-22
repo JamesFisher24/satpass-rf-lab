@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large RF / GIS raw data
+*.ziq
+*.iq
+*.raw
+*.wav
+*.laz
+*.las
+*.tif
+*.tiff
+
+# Local personal data & ad-hoc outputs
+local/
+site_config.json
+pass_correlation.csv
+site_horizon_profile.csv
+turnstile_analysis.png
+site_obstruction_analysis.png
