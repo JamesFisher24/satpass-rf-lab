@@ -9,6 +9,23 @@ It pairs two browser-based Three.js workspaces served locally from Python (no bu
 - **Pass Analyzer (`/`)**: 3D site geometry (terrain, buildings, LiDAR trees, horizon mask, sky dome), multi-pass orbital arcs colored by FSPL-normalized relative gain, live raycasted LOS & 0.6× First Fresnel Zone hit markers, synchronized 2D charts (Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar), A/B pass comparison, 72-hour upcoming pass predictor, and an antenna tuning lab with automatic parameter fitting.
 - **RF & Wave Sandbox (`/lab.html`)**: Local plane-wave lab for visualizing RHCP/LHCP/linear incoming waves, specular ground bounce and handedness flip, standing-wave current/charge animation on antenna elements, 3D radiation lobes (free space or over realistic soil/PEC), coax phasing stub calculator, and guided experiments comparing Crossed Turnstile, Horizontal/Vertical Dipoles, 120° V-Dipole, and QFH antennas.
 
+## Screenshots
+
+### 3D Pass Analyzer Overview
+USGS 3DEP LiDAR neighborhood, 3D buildings & tree canopy, live ground-bounce radiation lobe, and color-mapped METEOR M2-3 orbital arc.
+
+![3D Pass Analyzer Overview](photos/pass_analyzer_3d.png)
+
+### Antenna Tuning Lab & Gain vs Elevation
+Real-time Auto-Fit, link budget, 3D tree/building LOS hit marker, and measured vs modeled ground-bounce lobes/nulls.
+
+![Antenna Tuning Lab and Gain vs Elevation](photos/tuning_lab_gain_el.png)
+
+### RF & Wave Sandbox (`/lab.html`)
+Interactive 3D helical RHCP wave propagation, 120° V-Dipole radiation pattern, live receiver mismatch meter, and elevation cut scope.
+
+![RF and Wave Sandbox](photos/rf_wave_sandbox.png)
+
 ## Quick Start
 
 Requires Python 3.10+ (and Node.js 18+ only if running the JS unit tests).
@@ -149,6 +166,7 @@ viewer/
   vendor/                   # Bundled Three.js r170 & OrbitControls (MIT)
 viewer_data/site_3d.json    # Bundled anonymized USGS 3DEP + FEMA demo site
 passes/demo_meteor_m2-3.json# Bundled simulated METEOR M2-3 LRPT pass
+photos/                     # README screenshots
 tests/                      # Node.js physics tests & Python backend/API tests
 ```
 
