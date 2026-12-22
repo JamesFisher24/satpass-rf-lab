@@ -2,8 +2,9 @@
 """Export 3D site & pass JSON bundles for SatPass RF Lab.
 
 Modes:
-  --demo       : generate deterministic synthetic suburban site + simulated
-                 METEOR M2-3 pass (viewer_data/site_3d.json, passes/demo_meteor_m2-3.json)
+  --demo       : generate deterministic synthetic suburban site + realistic
+                 simulated METEOR M2-3 pass (viewer_data/site_3d.json, passes/demo_meteor_m2-3.json)
+  --sim-pass   : generate a realistic simulated METEOR M2-3 pass for an existing site_3d.json
   --flat-site  : generate a flat-ground site_3d.json (no LiDAR / FEMA required)
   --site-only  : build site_3d.json from real USGS 3DEP LiDAR + FEMA structures
   --pass-only  : build a pass JSON with 96-bin waterfall from a .ziq + CSV
@@ -182,9 +183,318 @@ def build_flat_site(out_site_json=OUT_SITE_JSON, site_name="Flat Ground Station"
     return site_payload
 
 
+def _gaussian_smooth_1d(arr: np.ndarray, sigma_samples: float) -> np.ndarray:
+    """Smooth a 1D array with a normalized Gaussian kernel (edge-padded)."""
+    if sigma_samples <= 0.1 or len(arr) < 3:
+        return arr.copy()
+    radius = max(1, int(math.ceil(3.0 * sigma_samples)))
+    x = np.arange(-radius, radius + 1, dtype=float)
+    kernel = np.exp(-0.5 * (x / sigma_samples) ** 2)
+    kernel /= np.sum(kernel)
+    padded = np.pad(arr, radius, mode="edge")
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def _circular_smooth_360(vals: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vals, dtype=float)
+    return 0.25 * np.roll(arr, 1) + 0.50 * arr + 0.25 * np.roll(arr, -1)
+
+
+def _turnstile_soil_db(az_arr: np.ndarray, el_arr: np.ndarray, h_ft: float, freq_hz: float,
+                       phase_deg: float = 82.0, amp_balance: float = 0.92, az_rot_deg: float = 35.0) -> np.ndarray:
+    """Complex RHCP turnstile gain (dB) over winter soil, matching viewer/rf_model.js."""
+    eps0 = 8.854187817e-12
+    c_mps = 299792458.0
+    lam_ft = (c_mps / freq_hz) * M2FT
+    h_lam = h_ft / lam_ft
+
+    phi = np.radians(az_arr - az_rot_deg)
+    el = np.radians(np.clip(el_arr, 0.1, 89.9))
+    s = np.sin(el)
+    c = np.cos(el)
+    cos_p = np.cos(phi)
+    sin_p = np.sin(phi)
+
+    delta = math.radians(phase_deg)
+    w = amp_balance * complex(math.cos(delta), math.sin(delta))
+    e_phi = -sin_p + w * cos_p
+    e_th = (cos_p + w * sin_p) * s
+    v_dir = 0.5 * (e_th - 1j * e_phi)
+
+    omega = 2.0 * math.pi * freq_hz
+    eps_c = 13.0 - 1j * 0.005 / (omega * eps0)
+    sq = np.sqrt(eps_c - c * c)
+    g_h = (s - sq) / (s + sq)
+    g_v = (eps_c * s - sq) / (eps_c * s + sq)
+    ejphi = np.exp(-1j * 4.0 * math.pi * h_lam * s)
+
+    v_ref = 0.5 * ((-g_v * ejphi) * e_th - 1j * (g_h * ejphi) * e_phi)
+    mag = np.maximum(np.abs(v_dir + v_ref), 1e-4)
+    return 20.0 * np.log10(mag)
+
+
+def _knife_edge_loss_db(nu: float, cap_db: float = 14.5) -> float:
+    """ITU-R P.526 single knife-edge diffraction loss (dB)."""
+    if nu <= -0.78:
+        return 0.0
+    val = 6.9 + 20.0 * math.log10(math.sqrt((nu - 0.1) ** 2 + 1.0) + nu - 0.1)
+    return max(0.0, min(cap_db, val))
+
+
+def simulate_realistic_pass(site_data: dict, out_pass_json: str = OUT_PASS_JSON, seed: int = 20261221):
+    """Generate a physically realistic simulated METEOR M2-3 LRPT pass for site_data."""
+    rng = np.random.default_rng(seed)
+    site = site_data["site"]
+    horizon = site_data["horizon"]
+    lat_deg = float(site["lat"])
+    lon_deg = float(site["lon"])
+    z_ground = float(site["z_ground_ft"])
+    ant_agl = float(site.get("default_ant_agl_ft", DEFAULT_ANT_AGL_FT))
+    freq_hz = float(site.get("freq_hz", DEFAULT_FREQ_HZ))
+    alt_km = (z_ground + ant_agl) / M2FT / 1000.0
+
+    bldg_el_raw = np.asarray(horizon["bldg_el"], dtype=float)
+    bldg_f1_raw = np.asarray(horizon["bldg_f1"], dtype=float)
+    all_el_raw = np.asarray(horizon["all_el"], dtype=float)
+    all_f1_raw = np.asarray(horizon["all_f1"], dtype=float)
+
+    bldg_el_sm = _circular_smooth_360(bldg_el_raw)
+    bldg_f1_sm = _circular_smooth_360(bldg_f1_raw)
+    all_el_sm = _circular_smooth_360(all_el_raw)
+    all_f1_sm = _circular_smooth_360(all_f1_raw)
+
+    sat = SGP4NearEarth(**parse_tle(TLE_LINE1, TLE_LINE2))
+    t_search0 = datetime.datetime(2026, 12, 20, 18, 0, 0, tzinfo=datetime.timezone.utc)
+
+    # Scan 72 h of passes and pick one with a great mix of clear sky & partial horizon interaction
+    candidates = []
+    cur = []
+    for k in range(72 * 360 + 1):
+        dt = t_search0 + datetime.timedelta(seconds=k * 10)
+        az, el, _dist_km, _dop = sat.az_el_range_doppler(dt, lat_deg, lon_deg, alt_km, freq_hz)
+        if el >= 2.0:
+            cur.append((dt, az, el))
+        elif cur:
+            max_el = max(x[2] for x in cur)
+            if 36.0 <= max_el <= 55.0 and len(cur) >= 35:
+                els_c = np.array([x[2] for x in cur])
+                azs_c = np.array([x[1] for x in cur])
+                aidx = np.floor(azs_c).astype(int) % 360
+                frac_clear = float(np.mean(els_c >= all_el_raw[aidx]))
+                frac_obs = 1.0 - frac_clear
+                # Ideal demo pass: 45%+ clear sky AND 10%-45% tree/building interaction
+                score = abs(max_el - 44.0) / 10.0
+                if 0.12 <= frac_obs <= 0.45:
+                    score -= 2.0
+                elif frac_obs > 0.03:
+                    score -= 0.7
+                if frac_clear < 0.45:
+                    score += 3.0
+                candidates.append((score, cur[0][0], cur[-1][0], max_el, frac_obs))
+            cur = []
+
+    if not candidates:
+        # Fallback: pick highest pass >= 25 deg
+        cur = []
+        for k in range(72 * 360 + 1):
+            dt = t_search0 + datetime.timedelta(seconds=k * 10)
+            az, el, _dist_km, _dop = sat.az_el_range_doppler(dt, lat_deg, lon_deg, alt_km, freq_hz)
+            if el >= 2.0:
+                cur.append((dt, az, el))
+            elif cur:
+                max_el = max(x[2] for x in cur)
+                if max_el >= 25.0:
+                    candidates.append((-max_el, cur[0][0], cur[-1][0], max_el, 0.0))
+                cur = []
+
+    candidates.sort(key=lambda c: c[0])
+    _, t_start, t_end, _, _ = candidates[0]
+    n_sec = int((t_end - t_start).total_seconds()) + 1
+    utcs_dt = [t_start + datetime.timedelta(seconds=s) for s in range(n_sec)]
+
+    az_arr = np.zeros(n_sec)
+    el_arr = np.zeros(n_sec)
+    rng_arr = np.zeros(n_sec)
+    dop_arr = np.zeros(n_sec)
+    for i, dt in enumerate(utcs_dt):
+        az_arr[i], el_arr[i], rng_arr[i], dop_arr[i] = sat.az_el_range_doppler(
+            dt, lat_deg, lon_deg, alt_km, freq_hz
+        )
+
+    tca_idx = int(np.argmin(rng_arr))
+    r_tca = float(rng_arr[tca_idx])
+    fspl = 20.0 * np.log10(rng_arr / r_tca)
+
+    # Realistic turnstile over winter soil with slight phasing/balance offset so Auto-Fit shines
+    model_db = _turnstile_soil_db(az_arr, el_arr, ant_agl, freq_hz, phase_deg=82.0, amp_balance=0.92, az_rot_deg=35.0)
+    # Anchor clear-sky peak around +16.8 dB
+    model_db = model_db - float(np.percentile(model_db, 99)) + 16.8
+
+    az_idx = np.floor(az_arr).astype(int) % 360
+    b_el = bldg_el_raw[az_idx]
+    b_f1 = bldg_f1_raw[az_idx]
+    a_el = all_el_raw[az_idx]
+    a_f1 = all_f1_raw[az_idx]
+
+    # Smooth Fresnel-smoothed obstruction losses (no binary step cliffs)
+    obs_loss = np.zeros(n_sec)
+    for i in range(n_sec):
+        ai = int(az_idx[i])
+        el_i = float(el_arr[i])
+        bl, bf = float(bldg_el_sm[ai]), float(bldg_f1_sm[ai])
+        al, af = float(all_el_sm[ai]), float(all_f1_sm[ai])
+
+        loss_b = 0.0
+        if bl > 0.2:
+            span_b = max(bf - bl, 1.5)
+            nu_b = 0.6 * (bl - el_i) / span_b
+            # Wood-frame residential houses at 137.9 MHz diffract/attenuate up to ~10.5 dB
+            loss_b = _knife_edge_loss_db(nu_b, cap_db=10.5)
+
+        loss_v = 0.0
+        if al > bl + 0.3:
+            span_v = max(af - al, 1.8)
+            x_v = (al - el_i) / span_v
+            # Soft logistic winter-canopy attenuation (0..5.5 dB)
+            loss_v = 5.5 / (1.0 + math.exp(-3.4 * (x_v + 0.15)))
+            if x_v < -1.1:
+                loss_v *= max(0.0, (x_v + 1.8) / 0.7)
+
+        obs_loss[i] = max(loss_b, loss_v) + 0.35 * min(loss_b, loss_v)
+
+    # Smooth horizon rolloff so AOS/LOS start naturally near -5..-3 dB SNR
+    horizon_rolloff = 4.5 * np.exp(-np.maximum(el_arr - 1.5, 0.0) / 3.8)
+
+    # Temporally correlated multipath fading (slow + medium)
+    slow_fade = _gaussian_smooth_1d(rng.normal(0.0, 1.0, size=n_sec), sigma_samples=14.0)
+    slow_fade = slow_fade / max(float(np.std(slow_fade)), 1e-6) * 1.1
+    med_fade = _gaussian_smooth_1d(rng.normal(0.0, 1.0, size=n_sec), sigma_samples=3.5)
+    med_fade = med_fade / max(float(np.std(med_fade)), 1e-6) * 0.55
+
+    # Clean signal estimate before fast 1 s measurement jitter
+    rel_gain_mean = model_db - obs_loss - horizon_rolloff + slow_fade + med_fade
+    snr_mean = rel_gain_mean - fspl
+
+    # Apply realistic FFT noise-floor behavior: weak signals bottom out smoothly around -6.5..-4.0 dB
+    jitter_std = np.where(snr_mean < 0.0, 0.72, 0.48)
+    snr_raw = snr_mean + rng.normal(0.0, 1.0, size=n_sec) * jitter_std
+    # Softly blend into the estimator noise floor (~ -5.8 dB ± 0.9 dB) using log-sum-exp
+    est_floor_db = -5.8 + rng.normal(0.0, 0.85, size=n_sec)
+    snr_db = 10.0 * np.log10(10.0 ** (snr_raw / 10.0) + 10.0 ** (est_floor_db / 10.0))
+    rel_gain = snr_db + fspl
+
+    # Gentle noise floor drift + fast jitter
+    n_drift = _gaussian_smooth_1d(rng.normal(0.0, 1.0, size=n_sec), sigma_samples=35.0)
+    n_drift = n_drift / max(float(np.std(n_drift)), 1e-6) * 0.35
+    noise_db = 47.2 + n_drift + rng.normal(0.0, 0.12, size=n_sec)
+
+    peak_idx = int(np.argmax(snr_db))
+    lo_offset_hz = -2380.0
+    dop_shifted = dop_arr + lo_offset_hz
+
+    # Realistic 96-bin raised-cosine OQPSK LRPT waterfall with 64-block Hann gamma speckle
+    n_bins = 96
+    f_min_hz, f_max_hz = -120000.0, 120000.0
+    db_min, db_max = -4.0, 22.0
+    bin_centers = np.linspace(f_min_hz, f_max_hz, n_bins)
+
+    rs_hz = 72000.0
+    alpha = 0.55
+    f_flat = 0.5 * rs_hz * (1.0 - alpha)  # 16.2 kHz
+    f_edge = 0.5 * rs_hz * (1.0 + alpha)  # 55.8 kHz
+    dc_bin = int(np.argmin(np.abs(bin_centers)))
+    spur1_bin = int(np.argmin(np.abs(bin_centers - (-84000.0))))
+    spur2_bin = int(np.argmin(np.abs(bin_centers - 94000.0)))
+
+    wf_lin = np.empty((n_sec, n_bins), dtype=np.float32)
+    for i in range(n_sec):
+        fc = dop_shifted[i]
+        df = np.abs(bin_centers - fc)
+        shape = np.zeros(n_bins, dtype=np.float64)
+        in_flat = df <= f_flat
+        in_roll = (df > f_flat) & (df <= f_edge)
+        shape[in_flat] = 1.0
+        shape[in_roll] = 0.5 * (1.0 + np.cos(math.pi * (df[in_roll] - f_flat) / (f_edge - f_flat)))
+        shape += 10.0 ** (-28.0 / 10.0)  # realistic -28 dB sidelobe floor
+
+        sig_lin = max(0.0, 10.0 ** (float(snr_db[i]) / 10.0) - 1.0)
+        psd_expected = 1.0 + sig_lin * shape
+        # Weak zero-IF DC spike and two narrowband local RFI spurs
+        psd_expected[dc_bin] += float(rng.uniform(0.45, 1.0))
+        psd_expected[spur1_bin] += float(rng.uniform(0.8, 2.2))
+        psd_expected[spur2_bin] += float(rng.uniform(0.4, 1.1))
+
+        # 64-block averaged Hann PSD follows a Gamma(k~48) distribution around expected PSD
+        wf_lin[i] = psd_expected * rng.gamma(shape=48.0, scale=1.0 / 48.0, size=n_bins)
+
+    wf_db = 10.0 * np.log10(np.maximum(wf_lin, 1e-4))
+    u8 = np.clip(np.round((wf_db - db_min) / (db_max - db_min) * 255.0), 0, 255).astype(np.uint8)
+    waterfall = {
+        "n_bins": n_bins,
+        "n_sec": n_sec,
+        "f_min_khz": round(f_min_hz / 1000.0, 1),
+        "f_max_khz": round(f_max_hz / 1000.0, 1),
+        "db_min": float(db_min),
+        "db_max": float(db_max),
+        "data_b64": base64.b64encode(u8.tobytes()).decode("ascii"),
+    }
+
+    pass_payload = {
+        "id": "demo_meteor_m2-3",
+        "label": f"DEMO METEOR M2-3 · Simulated ({float(np.max(el_arr)):.0f}° Max)",
+        "sat_name": "METEOR M2-3 (Simulated)",
+        "ziq_file": "(simulated demo pass)",
+        "tag": "Demo",
+        "notes": (
+            "Simulated VHF LRPT pass with ITU-R P.526 knife-edge building diffraction, "
+            "soft tree attenuation, correlated multipath fading, and RRC-shaped waterfall."
+        ),
+        "tle_line1": TLE_LINE1,
+        "tle_line2": TLE_LINE2,
+        "freq_hz": float(freq_hz),
+        "utc_start": utcs_dt[0].isoformat(),
+        "utc_end": utcs_dt[-1].isoformat(),
+        "duration_s": n_sec,
+        "doppler_rms_hz": 4.2,
+        "lo_offset_hz": lo_offset_hz,
+        "max_el_deg": round(float(np.max(el_arr)), 1),
+        "peak_snr_db": round(float(snr_db[peak_idx]), 2),
+        "peak_rel_gain_db": round(float(rel_gain[peak_idx]), 2),
+        "peak_sec": int(peak_idx),
+        "peak_az_deg": round(float(az_arr[peak_idx]), 1),
+        "peak_el_deg": round(float(el_arr[peak_idx]), 1),
+        "tca_sec": int(tca_idx),
+        "tca_az_deg": round(float(az_arr[tca_idx]), 1),
+        "tca_el_deg": round(float(el_arr[tca_idx]), 1),
+        "color": "#38bdf8",
+        "sec": list(range(n_sec)),
+        "utc": [dt.isoformat() for dt in utcs_dt],
+        "az": [round(float(v), 2) for v in az_arr],
+        "el": [round(float(v), 2) for v in el_arr],
+        "range_km": [round(float(v), 1) for v in rng_arr],
+        "doppler_hz": [round(float(v), 1) for v in dop_shifted],
+        "fspl_rel": [round(float(v), 2) for v in fspl],
+        "snr_db": [round(float(v), 2) for v in snr_db],
+        "noise_db": [round(float(v), 2) for v in noise_db],
+        "rel_gain_db": [round(float(v), 2) for v in rel_gain],
+        "bldg_el": [round(float(v), 1) for v in b_el],
+        "bldg_f1": [round(float(v), 1) for v in b_f1],
+        "all_el": [round(float(v), 1) for v in a_el],
+        "all_f1": [round(float(v), 1) for v in a_f1],
+        "waterfall": waterfall,
+    }
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_pass_json)), exist_ok=True)
+    with open(out_pass_json, "w", encoding="utf-8") as f:
+        json.dump(pass_payload, f, separators=(",", ":"))
+    print(
+        f"Saved simulated pass {out_pass_json} ({os.path.getsize(out_pass_json):,} bytes): "
+        f"{n_sec} s, max El {pass_payload['max_el_deg']}°, peak SNR {pass_payload['peak_snr_db']:+.1f} dB, "
+        f"start {utcs_dt[0].isoformat()}"
+    )
+    return pass_payload
 def build_demo_site_and_pass(out_site_json=OUT_SITE_JSON, out_pass_json=OUT_PASS_JSON):
-    """Deterministically generate a synthetic suburban site and simulated METEOR M2-3 pass."""
-    from analyze_site_obstructions import ground_bounce_models
+    """Deterministically generate a synthetic suburban site and realistic simulated METEOR M2-3 pass."""
 
     rng = np.random.default_rng(20261220)
     lat_deg = DEFAULT_LAT_DEG
@@ -377,168 +687,13 @@ def build_demo_site_and_pass(out_site_json=OUT_SITE_JSON, out_pass_json=OUT_PASS
         f"{len(buildings_out)} bldgs, {len(site_payload['trees_ext'])//3} tree pts"
     )
 
-    # 5. Deterministic simulated METEOR M2-3 pass from fallback TLE epoch
-    sat = SGP4NearEarth(**parse_tle(TLE_LINE1, TLE_LINE2))
-    alt_km = (z_ground + ant_agl) / M2FT / 1000.0
-    t_search0 = datetime.datetime(2026, 12, 20, 18, 0, 0, tzinfo=datetime.timezone.utc)
-
-    best_pass = None
-    cur = []
-    for k in range(48 * 360 + 1):  # 48 h at 10 s step
-        dt = t_search0 + datetime.timedelta(seconds=k * 10)
-        az, el, dist_km, dop = sat.az_el_range_doppler(dt, lat_deg, lon_deg, alt_km, freq_hz)
-        if el >= 3.0:
-            cur.append((dt, el))
-        elif cur:
-            max_el = max(x[1] for x in cur)
-            if 35.0 <= max_el <= 60.0 and len(cur) >= 30:
-                best_pass = (cur[0][0], cur[-1][0], max_el)
-                break
-            cur = []
-    if best_pass is None:
-        # Fallback: pick highest pass >= 25 deg if none in 35..60
-        cur = []
-        candidates = []
-        for k in range(48 * 360 + 1):
-            dt = t_search0 + datetime.timedelta(seconds=k * 10)
-            _, el, _, _ = sat.az_el_range_doppler(dt, lat_deg, lon_deg, alt_km, freq_hz)
-            if el >= 3.0:
-                cur.append((dt, el))
-            elif cur:
-                candidates.append((cur[0][0], cur[-1][0], max(x[1] for x in cur)))
-                cur = []
-        best_pass = max(candidates, key=lambda x: x[2])
-
-    t_start, t_end, _ = best_pass
-    n_sec = int((t_end - t_start).total_seconds()) + 1
-    utcs_dt = [t_start + datetime.timedelta(seconds=s) for s in range(n_sec)]
-
-    az_arr = np.zeros(n_sec)
-    el_arr = np.zeros(n_sec)
-    rng_arr = np.zeros(n_sec)
-    dop_arr = np.zeros(n_sec)
-    for i, dt in enumerate(utcs_dt):
-        az_arr[i], el_arr[i], rng_arr[i], dop_arr[i] = sat.az_el_range_doppler(
-            dt, lat_deg, lon_deg, alt_km, freq_hz
-        )
-
-    tca_idx = int(np.argmin(rng_arr))
-    r_tca = float(rng_arr[tca_idx])
-    fspl = 20.0 * np.log10(rng_arr / r_tca)
-
-    # Simulate realistic turnstile ground-bounce pattern + obstruction attenuation
-    _, _, _, soil_pat = ground_bounce_models(el_arr, h_ft=ant_agl)
-    model_db = 20.0 * np.log10(np.maximum(soil_pat, 1e-4))
-    model_db = model_db - np.max(model_db) + 17.2
-
-    az_idx = np.floor(az_arr).astype(int) % 360
-    b_el = bldg_el_hz[az_idx]
-    b_f1 = bldg_f1_hz[az_idx]
-    a_el = all_el_hz[az_idx]
-    a_f1 = all_f1_hz[az_idx]
-
-    atten = np.zeros(n_sec)
-    for i in range(n_sec):
-        if el_arr[i] < b_el[i]:
-            atten[i] += 7.5
-        elif el_arr[i] < a_el[i]:
-            atten[i] += 3.8
-        elif el_arr[i] < b_f1[i]:
-            atten[i] += 1.6
-        elif el_arr[i] < a_f1[i]:
-            atten[i] += 0.9
-
-    noise_sim = rng.normal(0.0, 0.42, size=n_sec)
-    rel_gain = model_db - atten + noise_sim
-    snr_db = rel_gain - fspl
-    noise_db = 47.0 + rng.normal(0.0, 0.18, size=n_sec)
-    peak_idx = int(np.argmax(snr_db))
-    lo_offset_hz = -2150.0
-    dop_shifted = dop_arr + lo_offset_hz
-
-    # Synthesize realistic 96-bin uint8 RF waterfall tracking the Doppler curve
-    n_bins = 96
-    f_min_hz, f_max_hz = -120000.0, 120000.0
-    db_min, db_max = -4.0, 22.0
-    bin_centers = np.linspace(f_min_hz, f_max_hz, n_bins)
-    wf_db = rng.normal(0.0, 0.55, size=(n_sec, n_bins))
-    for i in range(n_sec):
-        fc = dop_shifted[i]
-        # LRPT flat-top ~72 kHz wide with raised-cosine-like rolloff
-        dist = np.abs(bin_centers - fc)
-        shape = 1.0 / (1.0 + np.exp((dist - 36000.0) / 3500.0))
-        sig_lin = max(0.0, 10.0 ** (snr_db[i] / 10.0) - 1.0)
-        wf_db[i] = 10.0 * np.log10(np.maximum(1.0 + sig_lin * shape, 1e-3)) + rng.normal(0.0, 0.45, size=n_bins)
-
-    # Add a subtle narrow local RFI spur around +85 kHz for realism
-    spur_idx = int(np.argmin(np.abs(bin_centers - 85000.0)))
-    wf_db[:, spur_idx] += rng.uniform(3.0, 6.0, size=n_sec)
-
-    u8 = np.clip(np.round((wf_db - db_min) / (db_max - db_min) * 255.0), 0, 255).astype(np.uint8)
-    waterfall = {
-        "n_bins": n_bins,
-        "n_sec": n_sec,
-        "f_min_khz": round(f_min_hz / 1000.0, 1),
-        "f_max_khz": round(f_max_hz / 1000.0, 1),
-        "db_min": float(db_min),
-        "db_max": float(db_max),
-        "data_b64": base64.b64encode(u8.tobytes()).decode("ascii"),
-    }
-
-    pass_payload = {
-        "id": "demo_meteor_m2-3",
-        "label": f"DEMO METEOR M2-3 · Simulated ({float(np.max(el_arr)):.0f}° Max)",
-        "sat_name": "METEOR M2-3 (Simulated)",
-        "ziq_file": "(synthetic demo data)",
-        "tag": "Demo",
-        "notes": "Synthetic pass generated by build_viewer_data.py --demo for offline exploration.",
-        "tle_line1": TLE_LINE1,
-        "tle_line2": TLE_LINE2,
-        "freq_hz": float(freq_hz),
-        "utc_start": utcs_dt[0].isoformat(),
-        "utc_end": utcs_dt[-1].isoformat(),
-        "duration_s": n_sec,
-        "doppler_rms_hz": 4.2,
-        "lo_offset_hz": lo_offset_hz,
-        "max_el_deg": round(float(np.max(el_arr)), 1),
-        "peak_snr_db": round(float(snr_db[peak_idx]), 2),
-        "peak_rel_gain_db": round(float(rel_gain[peak_idx]), 2),
-        "peak_sec": int(peak_idx),
-        "peak_az_deg": round(float(az_arr[peak_idx]), 1),
-        "peak_el_deg": round(float(el_arr[peak_idx]), 1),
-        "tca_sec": int(tca_idx),
-        "tca_az_deg": round(float(az_arr[tca_idx]), 1),
-        "tca_el_deg": round(float(el_arr[tca_idx]), 1),
-        "color": "#38bdf8",
-        "sec": list(range(n_sec)),
-        "utc": [dt.isoformat() for dt in utcs_dt],
-        "az": [round(float(v), 2) for v in az_arr],
-        "el": [round(float(v), 2) for v in el_arr],
-        "range_km": [round(float(v), 1) for v in rng_arr],
-        "doppler_hz": [round(float(v), 1) for v in dop_shifted],
-        "fspl_rel": [round(float(v), 2) for v in fspl],
-        "snr_db": [round(float(v), 2) for v in snr_db],
-        "noise_db": [round(float(v), 2) for v in noise_db],
-        "rel_gain_db": [round(float(v), 2) for v in rel_gain],
-        "bldg_el": [round(float(v), 1) for v in b_el],
-        "bldg_f1": [round(float(v), 1) for v in b_f1],
-        "all_el": [round(float(v), 1) for v in a_el],
-        "all_f1": [round(float(v), 1) for v in a_f1],
-        "waterfall": waterfall,
-    }
-
-    os.makedirs(os.path.dirname(os.path.abspath(out_pass_json)), exist_ok=True)
-    with open(out_pass_json, "w", encoding="utf-8") as f:
-        json.dump(pass_payload, f, separators=(",", ":"))
-    print(
-        f"Saved demo pass {out_pass_json} ({os.path.getsize(out_pass_json):,} bytes): "
-        f"{n_sec} s, max El {pass_payload['max_el_deg']}°, start {utcs_dt[0].isoformat()}"
-    )
+    # 5. Deterministic realistic simulated METEOR M2-3 pass
+    return simulate_realistic_pass(site_payload, out_pass_json=out_pass_json, seed=20261221)
 
 
 def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lon_deg,
                ant_agl_ft=DEFAULT_ANT_AGL_FT, freq_hz=DEFAULT_FREQ_HZ,
-               shed_exclude_ft=15.0, anonymize=False):
+               shed_exclude_ft=15.0, anonymize=False, max_tree_pts=22000, round_coords=None):
     from analyze_site_obstructions import (
         join_buildings_with_lidar,
         load_fema_buildings,
@@ -553,6 +708,37 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
     h_agl = z - z_ground
 
     print(f"Loaded {len(e):,} LiDAR points from {n_nodes} EPT nodes; z_ground={z_ground:.2f} ft")
+
+    bldgs_raw = load_fema_buildings(fema_json, ant_lat_deg, ant_lon_deg)
+
+    # Many USGS 3DEP EPT datasets only classify Ground (2) and Unclassified (1).
+    # When Class 6 buildings are absent, separate buildings vs trees using FEMA footprints.
+    if int(np.sum(c == 6)) < 20 and bldgs_raw:
+        from matplotlib.path import Path as MplPath
+
+        c = c.copy()
+        in_bldg = np.zeros(len(e), dtype=bool)
+        for b in bldgs_raw:
+            poly = b["poly_xy"]
+            if len(poly) < 3:
+                continue
+            xmin, ymin = poly.min(axis=0) - 3.0
+            xmax, ymax = poly.max(axis=0) + 3.0
+            bb = (e >= xmin) & (e <= xmax) & (n >= ymin) & (n <= ymax)
+            if not np.any(bb):
+                continue
+            inside = MplPath(poly).contains_points(np.column_stack([e[bb], n[bb]]), radius=2.5)
+            idx_bb = np.where(bb)[0]
+            in_bldg[idx_bb[inside]] = True
+
+        m_bldg_inf = (c == 1) & in_bldg & (h_agl > 6.0)
+        m_veg_inf = (c == 1) & (~in_bldg) & (h_agl > 4.0)
+        c[m_bldg_inf] = 6
+        c[m_veg_inf] = 5
+        print(
+            f"No Class 6 present — inferred {int(np.sum(m_bldg_inf)):,} building pts "
+            f"and {int(np.sum(m_veg_inf)):,} tree pts via FEMA footprints"
+        )
 
     # Distant horizon excludes immediate overhanging branches while keeping Class 6 buildings down to shed_exclude_ft.
     veg_hz_r_min = 35.0
@@ -584,7 +770,6 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
 
     bldg_el_hz, bldg_f1_hz = bin_horizon(m_hz_bldg)
     all_el_hz, all_f1_hz = bin_horizon(m_hz_all)
-    bldgs_raw = load_fema_buildings(fema_json, ant_lat_deg, ant_lon_deg)
     bldgs_joined = join_buildings_with_lidar(bldgs_raw, e, n, z, c, z_ground, z_ant)
 
     buildings_out = []
@@ -618,15 +803,16 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
     m_ext = veg_mask & (r > veg_hz_r_min) & (r <= 360.0) & (h_agl > 3.5)
     m_ovr = np.isin(c, [1, 4, 5]) & (r <= veg_hz_r_min) & (h_agl > 10.0)
 
-    trees_ext = downsample_veg(e[m_ext], n[m_ext], h_agl[m_ext], max_pts=40000, seed=42)
-    trees_overhead = downsample_veg(e[m_ovr], n[m_ovr], h_agl[m_ovr], max_pts=2500, seed=7)
+    trees_ext = downsample_veg(e[m_ext], n[m_ext], h_agl[m_ext], max_pts=max_tree_pts, seed=42)
+    trees_overhead = downsample_veg(e[m_ovr], n[m_ovr], h_agl[m_ovr], max_pts=1500, seed=7) if np.any(m_ovr) else []
     terrain = build_terrain_grid(e, n, z, c, z_ground, half_extent=360.0, grid_n=57)
 
+    coord_digits = round_coords if round_coords is not None else 7
     site_payload = {
         "site": {
             "name": site_name,
-            "lat": round(float(ant_lat_deg), 7),
-            "lon": round(float(ant_lon_deg), 7),
+            "lat": round(float(ant_lat_deg), coord_digits),
+            "lon": round(float(ant_lon_deg), coord_digits),
             "z_ground_ft": round(z_ground, 2),
             "default_ant_agl_ft": float(ant_agl_ft),
             "freq_hz": float(freq_hz),
@@ -775,6 +961,7 @@ def main():
     ap = argparse.ArgumentParser(description="Build 3D site & pass JSON data for SatPass RF Lab.")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--demo", action="store_true", help="Generate deterministic synthetic demo site + pass")
+    mode.add_argument("--sim-pass", action="store_true", help="Generate a realistic simulated pass for an existing site_3d.json")
     mode.add_argument("--flat-site", action="store_true", help="Generate flat-ground site_3d.json (no LiDAR required)")
     mode.add_argument("--site-only", action="store_true", help="Build site_3d.json from real LiDAR + FEMA data")
     mode.add_argument("--pass-only", action="store_true", help="Build pass JSON from a .ziq + correlation CSV")
@@ -789,6 +976,9 @@ def main():
     ap.add_argument("--ant-agl", type=float, default=None, help="Antenna height AGL (ft)")
     ap.add_argument("--freq-mhz", type=float, default=None, help="RF frequency (MHz)")
     ap.add_argument("--anonymize", action="store_true", help="Replace real street addresses with Building #N")
+    ap.add_argument("--max-tree-pts", type=int, default=22000, help="Max external tree canopy points")
+    ap.add_argument("--round-coords", type=int, default=None, help="Round saved site lat/lon to N decimals")
+    ap.add_argument("--seed", type=int, default=20261221, help="Random seed for --sim-pass")
 
     ap.add_argument("--ziq", default=None, help="Path to .ziq recording (for --pass-only)")
     ap.add_argument("--pass-csv", default=None, help="Path to pass_correlation.csv (for --pass-only)")
@@ -812,6 +1002,10 @@ def main():
 
     if args.demo:
         build_demo_site_and_pass(out_site_json=args.out_site, out_pass_json=args.out_pass)
+    elif args.sim_pass:
+        with open(args.site_json, encoding="utf-8") as f:
+            site_data = json.load(f)
+        simulate_realistic_pass(site_data, out_pass_json=args.out_pass, seed=args.seed)
     elif args.flat_site:
         build_flat_site(
             out_site_json=args.out_site,
@@ -837,6 +1031,8 @@ def main():
             freq_hz=freq_hz,
             shed_exclude_ft=shed_excl,
             anonymize=args.anonymize,
+            max_tree_pts=args.max_tree_pts,
+            round_coords=args.round_coords,
         )
     elif args.pass_only:
         if not args.ziq or not args.pass_csv:

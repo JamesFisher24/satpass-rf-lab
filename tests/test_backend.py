@@ -100,6 +100,21 @@ class TestOrbitalAndHelpers(unittest.TestCase):
             self.assertEqual(len(data["horizon"]["bldg_el"]), 360)
             self.assertEqual(len(data["terrain"]["z_rel_ft"]), data["terrain"]["grid_n"] ** 2)
 
+    def test_simulate_realistic_pass(self):
+        with open(os.path.join(ROOT_DIR, "viewer_data", "site_3d.json"), encoding="utf-8") as f:
+            site_data = json.load(f)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "sim_pass.json")
+            p = bvd.simulate_realistic_pass(site_data, out_pass_json=out, seed=20261221)
+            self.assertGreaterEqual(p["duration_s"], 300)
+            self.assertGreaterEqual(p["max_el_deg"], 25.0)
+            rg = p["rel_gain_db"]
+            max_step = max(abs(rg[i + 1] - rg[i]) for i in range(len(rg) - 1))
+            self.assertLess(max_step, 5.5, f"unexpected cliff jump in rel_gain_db: {max_step:.2f} dB")
+            self.assertEqual(p["waterfall"]["n_bins"], 96)
+            self.assertEqual(p["waterfall"]["n_sec"], p["duration_s"])
+            self.assertTrue(p["waterfall"]["data_b64"])
+
 
 class TestStudioServerAPI(unittest.TestCase):
     def setUp(self):

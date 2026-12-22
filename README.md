@@ -20,7 +20,7 @@ pip install -r requirements.txt
 python3 turnstile_studio.py
 ```
 
-The server opens `http://127.0.0.1:8765` with the bundled **synthetic demo station** (`viewer_data/site_3d.json`) and **simulated METEOR M2-3 pass** (`passes/demo_meteor_m2-3.json`) so you can explore both workspaces immediately with no external data.
+The server opens `http://127.0.0.1:8765` with the bundled **demo station** (`viewer_data/site_3d.json`, built from anonymized public-domain USGS 3DEP LiDAR + FEMA USA Structures geometry) and a **physically simulated METEOR M2-3 LRPT pass** (`passes/demo_meteor_m2-3.json`) so you can explore both workspaces immediately with no external data.
 
 ## Configuring Your Own Station
 
@@ -46,16 +46,28 @@ Install the optional LiDAR dependency:
 pip install "laspy[lazrs]>=2.5"
 ```
 
-Place your USGS EPT `.laz` tiles in `local/ept_nodes/` and FEMA structure footprints JSON at `local/fema_structures.json`, then run:
+Download the USGS 3DEP EPT `.laz` tiles and FEMA building footprints for any US coordinate (uses only Python stdlib):
+
+```bash
+python3 fetch_site_data.py \
+  --lat 40.08 --lon -82.93 \
+  --radius-ft 450 \
+  --out-dir local/site_raw
+```
+
+Then build your 3D site JSON (automatically separates buildings vs trees via FEMA footprints if the USGS dataset only provides Ground + Unclassified points):
 
 ```bash
 python3 build_viewer_data.py --site-only \
-  --config site_config.json \
+  --ept-dir local/site_raw/ept_nodes \
+  --fema-json local/site_raw/fema_structures.json \
+  --lat 40.08 --lon -82.93 \
+  --site-name "My Station" \
   --out-site local/site_3d.json \
   --anonymize
 ```
 
-`--anonymize` replaces street addresses with generic labels (`Building #1`, `Building #2`, …).
+`--anonymize` replaces street addresses with generic labels (`Building #1`, `Building #2`, …). You can also add `--round-coords 2` if sharing a site bundle publicly.
 
 ### Running with Your Local Data
 
@@ -96,13 +108,21 @@ python3 analyze_site_obstructions.py \
   --out-png local/outputs/site_obstruction_analysis.png
 ```
 
-## Regenerating the Demo Dataset
+## Regenerating Demo / Simulated Pass Data
+
+Generate a realistic simulated METEOR M2-3 pass (ITU-R P.526 knife-edge building diffraction, soft VHF tree attenuation, correlated multipath fading, and raised-cosine OQPSK waterfall) for any `site_3d.json`:
+
+```bash
+python3 build_viewer_data.py --sim-pass \
+  --site-json viewer_data/site_3d.json \
+  --out-pass passes/demo_meteor_m2-3.json
+```
+
+Or rebuild a fully synthetic offline site + simulated pass without downloading LiDAR:
 
 ```bash
 python3 build_viewer_data.py --demo
 ```
-
-This deterministically rebuilds `viewer_data/site_3d.json` and `passes/demo_meteor_m2-3.json` using synthetic neighborhood geometry and a simulated METEOR M2-3 pass.
 
 ## Running Tests
 
@@ -115,9 +135,10 @@ python3 -m unittest discover -s tests -v
 
 ```text
 turnstile_studio.py         # Local HTTP server & REST API (/api/*)
+fetch_site_data.py          # Stdlib fetcher for USGS 3DEP LiDAR & FEMA building footprints
 analyze_turnstile_pass.py   # Self-contained SGP4 propagator & .ziq Doppler analyzer
 analyze_site_obstructions.py# Optional USGS LiDAR + FEMA building horizon analysis
-build_viewer_data.py        # Site/pass JSON builder (--demo, --flat-site, --site-only, --pass-only)
+build_viewer_data.py        # Site/pass JSON builder (--demo, --sim-pass, --flat-site, --site-only, --pass-only)
 site_config.example.json    # Example station configuration
 viewer/
   index.html, app.js        # 3D Pass Analyzer workspace
@@ -126,8 +147,8 @@ viewer/
   rf_model.js               # Pure EM physics, auto-fit solver, A/B compare, colormaps
   styles.css                # Shared dark-mode UI styling
   vendor/                   # Bundled Three.js r170 & OrbitControls (MIT)
-viewer_data/site_3d.json    # Bundled synthetic demo site
-passes/demo_meteor_m2-3.json# Bundled simulated demo pass
+viewer_data/site_3d.json    # Bundled anonymized USGS 3DEP + FEMA demo site
+passes/demo_meteor_m2-3.json# Bundled simulated METEOR M2-3 LRPT pass
 tests/                      # Node.js physics tests & Python backend/API tests
 ```
 
