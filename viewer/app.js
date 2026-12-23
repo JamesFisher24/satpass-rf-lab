@@ -1,12 +1,13 @@
 import * as THREE from "./vendor/three.module.min.js";
 import { OrbitControls } from "./vendor/OrbitControls.js";
 import {
+  ANTENNA_TYPES,
   C_MPS,
   DEG2RAD,
   M2FT,
   autoFitAntenna,
   computeABComparison,
-  computeTurnstileDetailed,
+  computeAntennaResponse,
   gainToColorRGB,
   median,
   smoothMedian,
@@ -48,15 +49,34 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+function clearGroup(grp) {
+  while (grp.children.length) {
+    const ch = grp.children[0];
+    grp.remove(ch);
+    ch.traverse?.((obj) => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) {
+        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+        else {
+          if (obj.material.map) obj.material.map.dispose();
+          obj.material.dispose();
+        }
+      }
+    });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // App State
 // ---------------------------------------------------------------------------
 const state = {
+  sites: [],
+  activeSiteId: null,
   siteData: null,
   passes: new Map(),         // id -> full pass object (real or predicted)
   visiblePasses: new Set(),  // ids
   activePassId: null,
-  secIdx: 318,
+  secIdx: 0,
   playing: false,
   speed: 15,
   followSat: false,
@@ -65,9 +85,10 @@ const state = {
   camAnim: null,             // { startMs, durMs, p0, t0, p1, t1 }
   modelCache: { anchorDb: 0, rmsDb: 0, passModelDb: [], lobes: [], nulls: [] },
   antenna: {
+    antennaType: "turnstile",
     heightFt: 10.0,
     reflector: "none",
-    groundType: "winter_soil",
+    groundType: "average_soil",
     phaseDeg: 90,
     ampBalance: 1.0,
     azRotDeg: 0,
@@ -75,7 +96,6 @@ const state = {
   layers: {
     buildings: true,
     trees: true,
-    overhead: false,
     horizon: false,
     pattern: true,
     heatmap: false,
@@ -109,7 +129,6 @@ controls.minDistance = 8;
 controls.target.set(0, 18, 0);
 controls.update();
 
-// Cancel smooth camera fly-to whenever the user grabs the controls
 controls.addEventListener("start", () => {
   state.camAnim = null;
   if (state.followSat) {
@@ -118,7 +137,6 @@ controls.addEventListener("start", () => {
   }
 });
 
-// Lighting (preserving original crisp dark aesthetic)
 scene.add(new THREE.AmbientLight(0xb9cde5, 0.72));
 scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.55));
 const dirLight = new THREE.DirectionalLight(0xffffff, 0.95);
@@ -132,7 +150,6 @@ scene.add(fillLight);
 const grpTerrain = new THREE.Group();
 const grpBuildings = new THREE.Group();
 const grpTrees = new THREE.Group();
-const grpOverhead = new THREE.Group();
 const grpSky = new THREE.Group();
 const grpHorizon = new THREE.Group();
 const grpAntenna = new THREE.Group();
@@ -144,7 +161,7 @@ const grpBounce = new THREE.Group();
 const grpHit = new THREE.Group();
 
 scene.add(
-  grpTerrain, grpBuildings, grpTrees, grpOverhead,
+  grpTerrain, grpBuildings, grpTrees,
   grpSky, grpHorizon, grpAntenna, grpPattern, grpHeatmap,
   grpPasses, grpSat, grpBounce, grpHit
 );
@@ -152,13 +169,12 @@ scene.add(
 let buildingMeshes = [];
 let selectedBldgMesh = null;
 let passGroups = new Map();
-let satMarker, losLine, fresnelCone, reflectorGroup, dipoleGroup, mastMesh;
+let satMarker, losLine, fresnelCone, mastMesh, antennaMount;
 let bounceInLine, bounceOutLine, bounceRing;
 let hitRing, hitStem;
 let patternMesh = null;
 let heatmapMesh = null;
-let extTreeArr = null;  // Float32Array [x, y, z, ...] in Three.js world space
-let ovrTreeArr = null;
+let extTreeArr = null;
 
 // ---------------------------------------------------------------------------
 // Text Sprite Helper
@@ -179,9 +195,10 @@ function makeTextSprite(text, color = "#e2e8f0", scale = 22) {
 }
 
 // ---------------------------------------------------------------------------
-// Build Static 3D Site Geometry (preserving existing dark visuals)
+// Static & Per-Site 3D Scene Builders
 // ---------------------------------------------------------------------------
 function buildTerrainAndGrid(terrain) {
+  clearGroup(grpTerrain);
   const n = terrain.grid_n;
   const half = terrain.half_extent_ft;
   const geom = new THREE.PlaneGeometry(half * 2, half * 2, n - 1, n - 1);
@@ -216,37 +233,39 @@ function buildTerrainAndGrid(terrain) {
 }
 
 function buildBuildings(buildings) {
+  clearGroup(grpBuildings);
   buildingMeshes = [];
+  selectedBldgMesh = null;
   for (const b of buildings) {
     if (!b.poly_xy || b.poly_xy.length < 3) continue;
-    // Shape in (e_ft, n_ft) + rotation.x = -PI/2 => exact (East, Up, -North)
     const shape = new THREE.Shape();
     b.poly_xy.forEach(([ex, ny], idx) => (idx === 0 ? shape.moveTo(ex, ny) : shape.lineTo(ex, ny)));
     const geom = new THREE.ExtrudeGeometry(shape, { depth: Math.max(8, b.roof_peak_ft), bevelEnabled: false });
 
-    const isClose = b.el_max_deg >= 12;
-    const isNNE = b.az_ctr >= 8 && b.az_ctr <= 35;
-    const baseColor = isClose ? 0x9c6b53 : isNNE ? 0x7e5f68 : 0x566273;
+    // Color purely by elevation obstruction angle (location-independent)
+    const baseColor = b.el_max_deg >= 15 ? 0x9c6b53 : b.el_max_deg >= 8 ? 0x766c75 : 0x566273;
     const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({
       color: baseColor, roughness: 0.8, metalness: 0.12, transparent: true, opacity: 0.84,
     }));
     mesh.rotation.x = -Math.PI / 2;
-    mesh.position.y = b.base_z_rel_ft;
+    mesh.position.y = b.base_z_rel_ft || 0;
     mesh.userData = { building: b, origColor: baseColor };
     grpBuildings.add(mesh);
     buildingMeshes.push(mesh);
 
     const line = new THREE.LineSegments(
       new THREE.EdgesGeometry(geom, 18),
-      new THREE.LineBasicMaterial({ color: isClose ? 0xfdba74 : 0x94a3b8, transparent: true, opacity: 0.55 })
+      new THREE.LineBasicMaterial({ color: b.el_max_deg >= 15 ? 0xfdba74 : 0x94a3b8, transparent: true, opacity: 0.55 })
     );
     line.rotation.x = -Math.PI / 2;
-    line.position.y = b.base_z_rel_ft;
+    line.position.y = b.base_z_rel_ft || 0;
     grpBuildings.add(line);
   }
 }
 
 function buildPointCloud(flatArr, size, colorFn, targetGroup) {
+  clearGroup(targetGroup);
+  if (!flatArr || flatArr.length < 3) return null;
   const n = Math.floor(flatArr.length / 3);
   const pos = new Float32Array(n * 3);
   const col = new Float32Array(n * 3);
@@ -266,10 +285,11 @@ function buildPointCloud(flatArr, size, colorFn, targetGroup) {
 }
 
 function buildSkyDome() {
+  clearGroup(grpSky);
   const antH = state.antenna.heightFt;
   for (const el of [0, 15, 30, 45, 60, 75]) {
     const pts = [];
-    for (let i = 0; i <= 120; i++) pts.push(azElToVec3((i / 120) * 360, el, SKY_RADIUS, antH));
+    for (let i = 0; i <= 120; i++) pts.push(azElToVec3((i / 120) * 360, el, SKY_RADIUS, 10));
     grpSky.add(new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(pts),
       new THREE.LineBasicMaterial({ color: el === 0 ? 0x475569 : 0x2a3b52, transparent: true, opacity: el === 0 ? 0.85 : 0.4 })
@@ -277,7 +297,7 @@ function buildSkyDome() {
   }
   for (let az = 0; az < 360; az += 45) {
     const pts = [];
-    for (let el = 0; el <= 90; el += 3) pts.push(azElToVec3(az, el, SKY_RADIUS, antH));
+    for (let el = 0; el <= 90; el += 3) pts.push(azElToVec3(az, el, SKY_RADIUS, 10));
     grpSky.add(new THREE.Line(
       new THREE.BufferGeometry().setFromPoints(pts),
       new THREE.LineBasicMaterial({ color: az % 90 === 0 ? 0x3b5372 : 0x223247, transparent: true, opacity: az % 90 === 0 ? 0.55 : 0.3 })
@@ -290,12 +310,14 @@ function buildSkyDome() {
   ];
   for (const [az, txt, col] of labels) {
     const sp = makeTextSprite(txt, col, az % 90 === 0 ? 28 : 18);
-    sp.position.copy(azElToVec3(az, 2.5, SKY_RADIUS + 14, antH));
+    sp.position.copy(azElToVec3(az, 2.5, SKY_RADIUS + 14, 10));
     grpSky.add(sp);
   }
+  grpSky.position.y = antH - 10.0;
 }
 
 function buildHorizonRibbon(horizon) {
+  clearGroup(grpHorizon);
   const antH = state.antenna.heightFt;
   const allSm = horizon.all_el.map((_, a, arr) => (arr[(a + 359) % 360] + arr[a] + arr[(a + 1) % 360]) / 3.0);
 
@@ -304,8 +326,8 @@ function buildHorizonRibbon(horizon) {
     const verts = new Float32Array(n * 2 * 3);
     const idxs = [];
     for (let a = 0; a < n; a++) {
-      const p0 = azElToVec3(a, 0, SKY_RADIUS - 1.5, antH);
-      const p1 = azElToVec3(a, elArr[a], SKY_RADIUS - 1.5, antH);
+      const p0 = azElToVec3(a, 0, SKY_RADIUS - 1.5, 10);
+      const p1 = azElToVec3(a, elArr[a], SKY_RADIUS - 1.5, 10);
       verts[a * 6] = p0.x; verts[a * 6 + 1] = p0.y; verts[a * 6 + 2] = p0.z;
       verts[a * 6 + 3] = p1.x; verts[a * 6 + 4] = p1.y; verts[a * 6 + 5] = p1.z;
       const b = (a + 1) % n;
@@ -314,7 +336,6 @@ function buildHorizonRibbon(horizon) {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(verts, 3));
     g.setIndex(idxs);
-    // FrontSide normal faces inward so outside camera looks straight through near wall
     return new THREE.Mesh(g, new THREE.MeshBasicMaterial({
       color: colorHex, transparent: true, opacity, side: THREE.FrontSide, depthWrite: false,
     }));
@@ -324,26 +345,30 @@ function buildHorizonRibbon(horizon) {
 
   const makeOutline = (elArr, hex, op) => {
     const pts = [];
-    for (let a = 0; a <= 360; a++) pts.push(azElToVec3(a % 360, elArr[a % 360], SKY_RADIUS - 1.0, antH));
+    for (let a = 0; a <= 360; a++) pts.push(azElToVec3(a % 360, elArr[a % 360], SKY_RADIUS - 1.0, 10));
     return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: hex, transparent: true, opacity: op }));
   };
   grpHorizon.add(makeOutline(allSm, 0x4ade80, 0.45));
   grpHorizon.add(makeOutline(horizon.bldg_el, 0xf59e0b, 0.65));
+  grpHorizon.position.y = antH - 10.0;
 }
 
-function buildShedAndAntenna() {
-  const shedMat = new THREE.MeshStandardMaterial({
-    color: 0x6b7280, transparent: true, opacity: 0.28, roughness: 0.9, side: THREE.DoubleSide,
-  });
-  const shedBox = new THREE.Mesh(new THREE.BoxGeometry(10, 7.5, 12), shedMat);
-  shedBox.position.set(0, 3.75, 0);
-  grpAntenna.add(shedBox);
-  const shedEdges = new THREE.LineSegments(
-    new THREE.EdgesGeometry(new THREE.BoxGeometry(10, 7.5, 12)),
-    new THREE.LineBasicMaterial({ color: 0x94a3b8, transparent: true, opacity: 0.6 })
+function buildAntennaAssembly() {
+  // Subtle universal mast base pad (no site-specific shed)
+  const basePad = new THREE.Mesh(
+    new THREE.CylinderGeometry(3.2, 3.8, 0.45, 24),
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.85, metalness: 0.2 })
   );
-  shedEdges.position.set(0, 3.75, 0);
-  grpAntenna.add(shedEdges);
+  basePad.position.y = 0.22;
+  grpAntenna.add(basePad);
+
+  const baseRing = new THREE.Mesh(
+    new THREE.RingGeometry(4.0, 4.9, 32),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8, side: THREE.DoubleSide, transparent: true, opacity: 0.45 })
+  );
+  baseRing.rotation.x = -Math.PI / 2;
+  baseRing.position.y = 0.12;
+  grpAntenna.add(baseRing);
 
   mastMesh = new THREE.Mesh(
     new THREE.CylinderGeometry(0.22, 0.28, 10, 12),
@@ -352,25 +377,8 @@ function buildShedAndAntenna() {
   mastMesh.position.y = 5;
   grpAntenna.add(mastMesh);
 
-  // Clean static copper-pipe turnstile (~7 ft visual span)
-  dipoleGroup = new THREE.Group();
-  const copperMat = new THREE.MeshStandardMaterial({ color: 0xd97745, metalness: 0.85, roughness: 0.22 });
-  const dipA = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.0, 14), copperMat);
-  dipA.rotation.x = Math.PI / 2;
-  const dipB = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.0, 14), copperMat);
-  dipB.rotation.z = Math.PI / 2;
-  const hub = new THREE.Mesh(new THREE.SphereGeometry(0.50, 12, 12), new THREE.MeshStandardMaterial({ color: 0xe2e8f0 }));
-  dipoleGroup.add(dipA, dipB, hub);
-  grpAntenna.add(dipoleGroup);
-
-  reflectorGroup = new THREE.Group();
-  const reflMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.65, roughness: 0.35 });
-  const rA = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 7.5, 12), reflMat);
-  rA.rotation.x = Math.PI / 2;
-  const rB = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 7.5, 12), reflMat);
-  rB.rotation.z = Math.PI / 2;
-  reflectorGroup.add(rA, rB);
-  grpAntenna.add(reflectorGroup);
+  antennaMount = new THREE.Group();
+  grpAntenna.add(antennaMount);
 
   // Satellite marker, LOS beam, 0.6x Fresnel cone
   satMarker = new THREE.Mesh(new THREE.SphereGeometry(5.5, 16, 16), new THREE.MeshBasicMaterial({ color: 0xfef08a }));
@@ -390,7 +398,7 @@ function buildShedAndAntenna() {
   }));
   grpSat.add(fresnelCone);
 
-  // Simple static specular ground-bounce ray + ground dot (off by default; full 3D wave lab is at /lab.html)
+  // Specular ground-bounce ray + ground marker
   bounceInLine = new THREE.Line(
     new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
     new THREE.LineDashedMaterial({ color: 0xf59e0b, dashSize: 5, gapSize: 3, transparent: true, opacity: 0.72 })
@@ -406,7 +414,7 @@ function buildShedAndAntenna() {
   bounceRing.rotation.x = -Math.PI / 2;
   grpBounce.add(bounceInLine, bounceOutLine, bounceRing);
 
-  // Exact Obstruction Hit Marker (pulsing ring + stem)
+  // Exact obstruction hit marker
   hitRing = new THREE.Mesh(
     new THREE.TorusGeometry(4.2, 0.75, 10, 28),
     new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.92 })
@@ -418,18 +426,84 @@ function buildShedAndAntenna() {
   grpHit.add(hitRing, hitStem);
   grpHit.visible = false;
 
-  updateAntennaGeometry();
+  rebuildAntennaMesh();
 }
 
-function updateAntennaGeometry() {
-  const h = state.antenna.heightFt;
+function rebuildAntennaMesh() {
+  if (!antennaMount) return;
+  clearGroup(antennaMount);
+  const p = state.antenna;
+  const h = p.heightFt;
   mastMesh.scale.y = h / 10.0;
   mastMesh.position.y = h / 2.0;
-  dipoleGroup.position.y = h;
-  dipoleGroup.rotation.y = -state.antenna.azRotDeg * DEG2RAD;
-  reflectorGroup.position.y = Math.max(0.8, h - 2.0);
-  reflectorGroup.rotation.y = -state.antenna.azRotDeg * DEG2RAD;
-  reflectorGroup.visible = state.antenna.reflector === "quarter_wave";
+
+  antennaMount.position.set(0, h, 0);
+  antennaMount.rotation.y = -p.azRotDeg * DEG2RAD;
+
+  const metalMat = new THREE.MeshStandardMaterial({ color: 0xd97745, metalness: 0.85, roughness: 0.22 });
+  const hub = new THREE.Mesh(new THREE.SphereGeometry(0.50, 12, 12), new THREE.MeshStandardMaterial({ color: 0xe2e8f0 }));
+  antennaMount.add(hub);
+
+  if (p.antennaType === "turnstile" || p.antennaType === "h_dipole") {
+    const dipA = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.0, 14), metalMat);
+    dipA.rotation.x = Math.PI / 2;
+    antennaMount.add(dipA);
+
+    if (p.antennaType === "turnstile") {
+      const dipB = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.0, 14), metalMat);
+      dipB.rotation.z = Math.PI / 2;
+      antennaMount.add(dipB);
+
+      if (p.reflector === "quarter_wave") {
+        const reflMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, metalness: 0.65, roughness: 0.35 });
+        const rA = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 7.5, 12), reflMat);
+        rA.rotation.x = Math.PI / 2; rA.position.y = -2.0;
+        const rB = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 7.5, 12), reflMat);
+        rB.rotation.z = Math.PI / 2; rB.position.y = -2.0;
+        antennaMount.add(rA, rB);
+      }
+    }
+  } else if (p.antennaType === "v_dipole_120") {
+    for (const sign of [-1, 1]) {
+      const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 3.8, 12), metalMat);
+      const ang = sign * 60 * DEG2RAD;
+      arm.rotation.x = Math.PI / 2;
+      arm.rotation.z = -ang;
+      arm.position.set(Math.sin(ang) * 1.9, 0, -Math.cos(ang) * 1.9);
+      antennaMount.add(arm);
+    }
+  } else if (p.antennaType === "v_dipole") {
+    const dipV = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.0, 14), metalMat);
+    dipV.position.x = 1.1;
+    const boom = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 1.1, 10), new THREE.MeshStandardMaterial({ color: 0x94a3b8 }));
+    boom.rotation.z = Math.PI / 2; boom.position.x = 0.55;
+    antennaMount.add(dipV, boom);
+  } else if (p.antennaType === "qfh") {
+    const makeHelixLoop = (rotOffset, colorHex) => {
+      const pts = [];
+      const hQ = 5.4, radQ = 1.35, segs = 32;
+      for (let i = 0; i <= segs; i++) {
+        const u = i / segs;
+        const y = -hQ / 2 + u * hQ;
+        const th = rotOffset + u * Math.PI;
+        pts.push(new THREE.Vector3(radQ * Math.cos(th), y, radQ * Math.sin(th)));
+      }
+      for (let i = segs; i >= 0; i--) {
+        const u = i / segs;
+        const y = -hQ / 2 + u * hQ;
+        const th = rotOffset + Math.PI + u * Math.PI;
+        pts.push(new THREE.Vector3(radQ * Math.cos(th), y, radQ * Math.sin(th)));
+      }
+      const curve = new THREE.CatmullRomCurve3(pts, true);
+      antennaMount.add(new THREE.Mesh(
+        new THREE.TubeGeometry(curve, 72, 0.15, 8, true),
+        new THREE.MeshStandardMaterial({ color: colorHex, metalness: 0.78, roughness: 0.25 })
+      ));
+    };
+    makeHelixLoop(0, 0xfbbf24);
+    makeHelixLoop(Math.PI / 2, 0xd97745);
+  }
+
   grpSky.position.y = h - 10.0;
   grpHorizon.position.y = h - 10.0;
 }
@@ -440,8 +514,10 @@ function updateAntennaGeometry() {
 function rebuildPatternMesh() {
   if (patternMesh) {
     grpPattern.remove(patternMesh);
-    patternMesh.geometry.dispose();
-    patternMesh.material.dispose();
+    patternMesh.traverse?.((obj) => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) obj.material.dispose();
+    });
     patternMesh = null;
   }
   const nAz = 72, nEl = 24;
@@ -453,7 +529,7 @@ function rebuildPatternMesh() {
   for (let ie = 0; ie <= nEl; ie++) {
     const el = 2 + (ie / nEl) * 86;
     for (let ia = 0; ia <= nAz; ia++) {
-      const g = computeTurnstileDetailed((ia / nAz) * 360, el, state.antenna, freqHz).mag;
+      const g = computeAntennaResponse((ia / nAz) * 360, el, state.antenna, "rhcp", freqHz).mag;
       vals[ie * (nAz + 1) + ia] = g;
       if (g > maxMag) maxMag = g;
     }
@@ -498,15 +574,11 @@ function rebuildPatternMesh() {
 }
 
 // ---------------------------------------------------------------------------
-// Empirical 3D Measured Sky Heatmap (Gaussian angular kernel across passes)
+// Empirical 3D Measured Sky Heatmap
 // ---------------------------------------------------------------------------
 function rebuildSkyHeatmap() {
-  if (heatmapMesh) {
-    grpHeatmap.remove(heatmapMesh);
-    heatmapMesh.geometry.dispose();
-    heatmapMesh.material.dispose();
-    heatmapMesh = null;
-  }
+  clearGroup(grpHeatmap);
+  heatmapMesh = null;
 
   const samples = [];
   for (const [id, p] of state.passes.entries()) {
@@ -554,8 +626,6 @@ function rebuildSkyHeatmap() {
         const alpha = Math.min(0.62, 0.14 + 0.48 * Math.min(1, wSum / 2.2));
         col[k * 4] = r; col[k * 4 + 1] = g; col[k * 4 + 2] = b; col[k * 4 + 3] = alpha;
         validGrid[k] = 1;
-      } else {
-        col[k * 4] = 0; col[k * 4 + 1] = 0; col[k * 4 + 2] = 0; col[k * 4 + 3] = 0;
       }
     }
   }
@@ -586,7 +656,7 @@ function rebuildSkyHeatmap() {
 // Pass Arcs in 3D
 // ---------------------------------------------------------------------------
 function rebuildPassArcs() {
-  for (const g of passGroups.values()) grpPasses.remove(g);
+  clearGroup(grpPasses);
   passGroups.clear();
 
   const antH = state.antenna.heightFt;
@@ -600,6 +670,7 @@ function rebuildPassArcs() {
     const stride = Math.max(1, Math.floor(n / 180));
     for (let i = 0; i < n; i += stride) curvePts.push(azElToVec3(p.az[i], p.el[i], SKY_RADIUS, antH));
     if ((n - 1) % stride !== 0) curvePts.push(azElToVec3(p.az[n - 1], p.el[n - 1], SKY_RADIUS, antH));
+    if (curvePts.length < 2) continue;
     const curve = new THREE.CatmullRomCurve3(curvePts);
 
     const segs = 180;
@@ -633,17 +704,16 @@ function rebuildPassArcs() {
 }
 
 // ---------------------------------------------------------------------------
-// Live Obstruction Raycast (Exact Building Mesh + LiDAR Tree Point Scan)
+// Live Obstruction Raycast
 // ---------------------------------------------------------------------------
 const hitRaycaster = new THREE.Raycaster();
 const _tmpDir = new THREE.Vector3();
 
-function findExactObstructionHit(antPos, satPos, elDeg) {
+function findExactObstructionHit(antPos, satPos) {
   _tmpDir.copy(satPos).sub(antPos).normalize();
   const maxDist = 360.0;
   let bestHit = null;
 
-  // 1. Exact Three.js raycast against 3D extruded FEMA buildings
   hitRaycaster.set(antPos, _tmpDir);
   hitRaycaster.far = maxDist;
   const bHits = hitRaycaster.intersectObjects(buildingMeshes, false);
@@ -657,24 +727,22 @@ function findExactObstructionHit(antPos, satPos, elDeg) {
     };
   }
 
-  // 2. Scan LiDAR vegetation points for closest LOS (<=4 ft) or 0.6x Fresnel graze
   const lamFt = state.siteData?.site?.freq_hz ? (C_MPS / state.siteData.site.freq_hz) * M2FT : LAMBDA_FT_DEFAULT;
-  const scanArr = (arr, isOvr) => {
-    if (!arr) return;
+  if (extTreeArr) {
     const dx = _tmpDir.x, dy = _tmpDir.y, dz = _tmpDir.z;
     const ox = antPos.x, oy = antPos.y, oz = antPos.z;
-    for (let i = 0; i < arr.length; i += 3) {
-      const px = arr[i] - ox, py = arr[i + 1] - oy, pz = arr[i + 2] - oz;
+    for (let i = 0; i < extTreeArr.length; i += 3) {
+      const px = extTreeArr[i] - ox, py = extTreeArr[i + 1] - oy, pz = extTreeArr[i + 2] - oz;
       const t = px * dx + py * dy + pz * dz;
-      if (t < (isOvr ? 4 : 18) || t > maxDist) continue;
+      if (t < 5 || t > maxDist) continue;
       if (bestHit && bestHit.type === "blocked" && t >= bestHit.dist) continue;
       const rx = px - t * dx, ry = py - t * dy, rz = pz - t * dz;
       const dPerpSq = rx * rx + ry * ry + rz * rz;
-      if (dPerpSq <= 16.0) { // <= 4 ft direct LOS clip
+      if (dPerpSq <= 16.0) {
         bestHit = {
           type: "blocked",
-          label: `${isOvr ? "Shed Tree" : "Tree"} @ ${t.toFixed(0)} ft (${arr[i + 1].toFixed(0)} ft AGL)`,
-          point: new THREE.Vector3(arr[i], arr[i + 1], arr[i + 2]),
+          label: `Tree @ ${t.toFixed(0)} ft (${extTreeArr[i + 1].toFixed(0)} ft AGL)`,
+          point: new THREE.Vector3(extTreeArr[i], extTreeArr[i + 1], extTreeArr[i + 2]),
           dist: t,
         };
       } else if (!bestHit) {
@@ -683,28 +751,33 @@ function findExactObstructionHit(antPos, satPos, elDeg) {
           bestHit = {
             type: "fresnel",
             label: `Fresnel: Tree @ ${t.toFixed(0)} ft`,
-            point: new THREE.Vector3(arr[i], arr[i + 1], arr[i + 2]),
+            point: new THREE.Vector3(extTreeArr[i], extTreeArr[i + 1], extTreeArr[i + 2]),
             dist: t,
           };
         }
       }
     }
-  };
-  scanArr(extTreeArr, false);
-  if (state.layers.overhead) scanArr(ovrTreeArr, true);
-
+  }
   return bestHit;
 }
 
 // ---------------------------------------------------------------------------
-// Live Model Cache & Active Pass Telemetry
+// Live Model Cache & Telemetry
 // ---------------------------------------------------------------------------
+function updateAntennaControlVisibility() {
+  const antType = state.antenna.antennaType;
+  const isTurnstile = antType === "turnstile";
+  const hasRot = isTurnstile || antType === "v_dipole_120" || antType === "h_dipole";
+  document.querySelectorAll(".turnstile-only").forEach((el) => el.classList.toggle("hidden", !isTurnstile));
+  document.getElementById("wrapRot").classList.toggle("hidden", !hasRot);
+  document.getElementById("presetReflectorBtn").classList.toggle("hidden", !isTurnstile);
+}
+
 function refreshPredictedPassValues() {
   for (const p of state.passes.values()) {
     if (!p.isPredicted) continue;
-    const freqHz = p.freq_hz || 137.9e6;
-    const raw = p.sec.map((_, i) => computeTurnstileDetailed(p.az[i], p.el[i], state.antenna, freqHz).db);
-    // Reference peak around +17 dB so viridis scale matches real passes intuitively
+    const freqHz = p.freq_hz || state.siteData?.site?.freq_hz || 137.9e6;
+    const raw = p.sec.map((_, i) => computeAntennaResponse(p.az[i], p.el[i], state.antenna, "rhcp", freqHz).db);
     const mx = Math.max(...raw);
     const shifted = raw.map((v) => v - mx + 17.0);
     p.rel_gain_db = shifted;
@@ -718,10 +791,26 @@ function refreshPredictedPassValues() {
 
 function updateModelCache() {
   refreshPredictedPassValues();
+  updateAntennaControlVisibility();
+  const freqHz = state.siteData?.site?.freq_hz || 137.9e6;
+  const lamFt = (C_MPS / freqHz) * M2FT;
+  document.getElementById("lblHeight").textContent = `${state.antenna.heightFt.toFixed(1)} ft (${(state.antenna.heightFt / lamFt).toFixed(2)} λ)`;
+  const ph = state.antenna.phaseDeg;
+  const polTxt = ph > 45 ? "RHCP" : ph < -45 ? "LHCP" : Math.abs(ph) < 15 ? "Linear" : "Ellip";
+  document.getElementById("lblPhase").textContent = `${ph >= 0 ? "+" : ""}${ph}° (${polTxt})`;
+  document.getElementById("lblBalance").textContent = `${Math.round(state.antenna.ampBalance * 100)}%`;
+  document.getElementById("lblRot").textContent = `${state.antenna.azRotDeg}°`;
+
   const p = state.passes.get(state.activePassId);
-  if (!p) return;
-  const freqHz = p.freq_hz || 137.9e6;
-  const rawDb = p.sec.map((_, i) => computeTurnstileDetailed(p.az[i], p.el[i], state.antenna, freqHz).db);
+  if (!p) {
+    state.modelCache = { anchorDb: 0, rmsDb: 0, passModelDb: [], lobes: [], nulls: [] };
+    document.getElementById("modelRms").textContent = "RMS: —";
+    document.getElementById("modelNote").textContent = `${ANTENNA_TYPES[state.antenna.antennaType]?.label || "Antenna"} active.`;
+    return;
+  }
+
+  const pFreq = p.freq_hz || freqHz;
+  const rawDb = p.sec.map((_, i) => computeAntennaResponse(p.az[i], p.el[i], state.antenna, "rhcp", pFreq).db);
   const relS = smoothMedian(p.rel_gain_db, 2);
 
   let offset = 0;
@@ -741,9 +830,9 @@ function updateModelCache() {
   }
   const rms = p.isPredicted ? 0 : Math.sqrt(sqSum / p.sec.length);
 
-  const refAz = p.peak_az_deg || 102;
+  const refAz = p.peak_az_deg || 90;
   const sweep = [];
-  for (let el = 1; el <= 89; el += 0.5) sweep.push({ el, db: computeTurnstileDetailed(refAz, el, state.antenna, freqHz).db });
+  for (let el = 1; el <= 89; el += 0.5) sweep.push({ el, db: computeAntennaResponse(refAz, el, state.antenna, "rhcp", pFreq).db });
   const lobes = [], nulls = [];
   for (let i = 1; i < sweep.length - 1; i++) {
     if (sweep[i].db > sweep[i - 1].db && sweep[i].db > sweep[i + 1].db && sweep[i].el <= 80) lobes.push(sweep[i].el);
@@ -752,22 +841,17 @@ function updateModelCache() {
 
   state.modelCache = { anchorDb: offset, rmsDb: rms, passModelDb: fitted, lobes, nulls };
   document.getElementById("modelRms").textContent = p.isPredicted ? "PREVIEW" : `RMS: ${rms.toFixed(1)} dB`;
-  const lamFt = (C_MPS / freqHz) * M2FT;
-  document.getElementById("lblHeight").textContent = `${state.antenna.heightFt.toFixed(1)} ft (${(state.antenna.heightFt / lamFt).toFixed(2)} λ)`;
-  const ph = state.antenna.phaseDeg;
-  const polTxt = ph > 45 ? "RHCP" : ph < -45 ? "LHCP" : Math.abs(ph) < 15 ? "Linear" : "Ellip";
-  document.getElementById("lblPhase").textContent = `${ph >= 0 ? "+" : ""}${ph}° (${polTxt})`;
-  document.getElementById("lblBalance").textContent = `${Math.round(state.antenna.ampBalance * 100)}%`;
-  document.getElementById("lblRot").textContent = `${state.antenna.azRotDeg}°`;
 
-  const noteParts = [];
-  if (state.antenna.reflector === "quarter_wave") noteParts.push("λ/4 reflector active — ground-bounce nulls suppressed.");
-  else if (state.antenna.groundType === "free_space") noteParts.push("Free space — no ground reflection (pure antenna pattern).");
-  else {
+  const noteParts = [ANTENNA_TYPES[state.antenna.antennaType]?.short || "Turnstile"];
+  if (state.antenna.antennaType === "turnstile" && state.antenna.reflector === "quarter_wave") {
+    noteParts.push("λ/4 reflector active — ground-bounce nulls suppressed.");
+  } else if (state.antenna.groundType === "free_space") {
+    noteParts.push("Free space — no ground reflection.");
+  } else {
     if (lobes.length) noteParts.push(`Lobes: ${lobes.slice(0, 4).map((x) => x.toFixed(0) + "°").join(", ")}`);
     if (nulls.length) noteParts.push(`Nulls: ${nulls.slice(0, 4).map((x) => x.toFixed(0) + "°").join(", ")}`);
   }
-  document.getElementById("modelNote").textContent = noteParts.join(" · ") || "Monotonic elevation pattern.";
+  document.getElementById("modelNote").textContent = noteParts.join(" · ");
 }
 
 function getClearanceStatus(p, i) {
@@ -784,9 +868,28 @@ const chartDeck = new ChartDeck(document.getElementById("chartCanvas"), (secIdx)
   updateActiveSatVisuals();
 });
 
+function clearActiveTelemetry() {
+  grpSat.visible = false;
+  grpBounce.visible = false;
+  grpHit.visible = false;
+  document.getElementById("scrubSec").textContent = "t = —";
+  document.getElementById("scrubUtc").textContent = "No pass loaded";
+  ["telAz", "telEl", "telRange", "telSnr", "hudGain", "hudModel", "hudResid", "hudBounce", "hudHit",
+    "lbTime", "lbSnr", "lbFspl", "lbGain", "lbMod", "lbRes", "lbMargin"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) { el.textContent = "—"; el.style.color = ""; }
+  });
+  const badge = document.getElementById("telStatus");
+  badge.textContent = "—";
+  badge.className = "badge";
+  chartDeck.draw(state);
+}
+
 function updateActiveSatVisuals() {
   const p = state.passes.get(state.activePassId);
-  if (!p) return;
+  if (!p) { clearActiveTelemetry(); return; }
+  grpSat.visible = true;
+
   const i = Math.max(0, Math.min(p.sec.length - 1, Math.round(state.secIdx)));
   const antH = state.antenna.heightFt;
   const antPos = new THREE.Vector3(0, antH, 0);
@@ -804,8 +907,7 @@ function updateActiveSatVisuals() {
   fresnelCone.material.color.setHex(st.hex);
   fresnelCone.visible = state.layers.fresnel;
 
-  // Simple static specular ground-bounce ray + ground dot (off by default; full 3D wave lab is at /lab.html)
-  const det = computeTurnstileDetailed(p.az[i], p.el[i], state.antenna, p.freq_hz || 137.9e6);
+  const det = computeAntennaResponse(p.az[i], p.el[i], state.antenna, "rhcp", p.freq_hz || 137.9e6);
   const ic = det.interferenceCos;
   const dPhiDeg = Math.round(det.phaseDiffRad * (180 / Math.PI));
   const bounceHex = ic > 0.3 ? 0x22c55e : ic < -0.3 ? 0xef4444 : 0xf59e0b;
@@ -814,10 +916,11 @@ function updateActiveSatVisuals() {
     : ic < -0.3
       ? `Destructive (${dPhiDeg >= 0 ? "+" : ""}${dPhiDeg}°)`
       : `Partial (${dPhiDeg >= 0 ? "+" : ""}${dPhiDeg}°)`;
-  const isFreeSpace = state.antenna.reflector !== "quarter_wave" && state.antenna.groundType === "free_space";
+  const hasRefl = state.antenna.antennaType === "turnstile" && state.antenna.reflector === "quarter_wave";
+  const isFreeSpace = !hasRefl && state.antenna.groundType === "free_space";
   if (isFreeSpace || !state.layers.bounce) {
     grpBounce.visible = false;
-  } else if (state.antenna.reflector === "quarter_wave") {
+  } else if (hasRefl) {
     const azR = p.az[i] * DEG2RAD;
     const bp = new THREE.Vector3(Math.sin(azR) * 2.0, Math.max(0.8, antH - 2.0), -Math.cos(azR) * 2.0);
     bounceOutLine.geometry.setFromPoints([bp, antPos]);
@@ -843,8 +946,7 @@ function updateActiveSatVisuals() {
     grpBounce.visible = true;
   }
 
-  // Exact Obstruction Hit Marker
-  const hit = findExactObstructionHit(antPos, satPos, p.el[i]);
+  const hit = findExactObstructionHit(antPos, satPos);
   if (hit && state.layers.hitMarker) {
     grpHit.visible = true;
     const hHex = hit.type === "blocked" ? 0xef4444 : 0xf59e0b;
@@ -857,10 +959,9 @@ function updateActiveSatVisuals() {
     grpHit.visible = false;
   }
 
-  // Telemetry & HUD
   const modVal = state.modelCache.passModelDb[i] ?? 0;
   const resid = p.rel_gain_db[i] - modVal;
-  document.getElementById("timeSlider").max = p.sec.length - 1;
+  document.getElementById("timeSlider").max = Math.max(0, p.sec.length - 1);
   document.getElementById("timeSlider").value = i;
   document.getElementById("scrubSec").textContent = `t = ${p.sec[i]} s`;
   document.getElementById("scrubUtc").textContent = p.utc[i] ? p.utc[i].replace("T", " ").replace("+00:00", " UTC").slice(0, 23) : "—";
@@ -874,12 +975,11 @@ function updateActiveSatVisuals() {
   document.getElementById("hudGain").textContent = fmtDb(p.rel_gain_db[i]);
   document.getElementById("hudModel").textContent = fmtDb(modVal);
   document.getElementById("hudResid").textContent = p.isPredicted ? "—" : fmtDb(resid);
-  document.getElementById("hudBounce").textContent = isFreeSpace ? "Free space (none)" : (state.antenna.reflector === "quarter_wave" ? "λ/4 Refl (cyan)" : bounceTxt);
-  document.getElementById("hudBounce").style.color = isFreeSpace ? "#94a3b8" : (state.antenna.reflector === "quarter_wave" ? "#38bdf8" : (ic > 0.3 ? "#4ade80" : ic < -0.3 ? "#f87171" : "#fbbf24"));
+  document.getElementById("hudBounce").textContent = isFreeSpace ? "Free space (none)" : (hasRefl ? "λ/4 Refl (cyan)" : bounceTxt);
+  document.getElementById("hudBounce").style.color = isFreeSpace ? "#94a3b8" : (hasRefl ? "#38bdf8" : (ic > 0.3 ? "#4ade80" : ic < -0.3 ? "#f87171" : "#fbbf24"));
   document.getElementById("hudHit").textContent = hit ? hit.label : "Clear sky";
   document.getElementById("hudHit").style.color = !hit ? "#4ade80" : hit.type === "blocked" ? "#f87171" : "#fbbf24";
 
-  // Link Budget Card
   document.getElementById("lbTime").textContent = `t = ${p.sec[i]} s · El ${p.el[i].toFixed(1)}°`;
   document.getElementById("lbSnr").textContent = p.isPredicted ? "pred" : fmtDb(p.snr_db[i]);
   document.getElementById("lbFspl").textContent = fmtDb(p.fspl_rel[i]);
@@ -898,12 +998,101 @@ function updateActiveSatVisuals() {
 }
 
 // ---------------------------------------------------------------------------
+// Site Switcher & Multi-Site Loading
+// ---------------------------------------------------------------------------
+function renderSiteSelector() {
+  const sel = document.getElementById("siteSelect");
+  sel.innerHTML = "";
+  for (const s of state.sites) {
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = s.name;
+    if (s.id === state.activeSiteId) opt.selected = true;
+    sel.appendChild(opt);
+  }
+  const activeMeta = state.sites.find((s) => s.id === state.activeSiteId);
+  document.getElementById("deleteSiteBtn").classList.toggle("hidden", !activeMeta || !!activeMeta.protected);
+}
+
+async function refreshSiteList() {
+  const d = await (await fetch("/api/sites")).json();
+  state.sites = d.sites || [];
+  if (!state.activeSiteId || !state.sites.some((s) => s.id === state.activeSiteId)) {
+    state.activeSiteId = d.default_site_id || state.sites[0]?.id || null;
+  }
+  renderSiteSelector();
+}
+
+async function activateSite(siteId) {
+  state.activeSiteId = siteId;
+  state.playing = false;
+  document.getElementById("playBtn").textContent = "▶";
+  hideTooltip();
+  renderSiteSelector();
+
+  const res = await fetch(`/api/site?site=${encodeURIComponent(siteId)}`);
+  if (!res.ok) throw new Error(`Failed to load site ${siteId}`);
+  state.siteData = await res.json();
+  const s = state.siteData.site;
+  const latHem = s.lat >= 0 ? "N" : "S";
+  const lonHem = s.lon >= 0 ? "E" : "W";
+  document.getElementById("siteSubtitle").textContent =
+    `${s.name} · ${Math.abs(s.lat).toFixed(4)}°${latHem}, ${Math.abs(s.lon).toFixed(4)}°${lonHem} · Ground ${s.z_ground_ft.toFixed(0)} ft`;
+
+  // Sync default antenna height to site config
+  state.antenna.heightFt = Number(s.default_ant_agl_ft || 10);
+  document.getElementById("ctrlHeight").value = state.antenna.heightFt;
+  document.getElementById("fitBanner").classList.add("hidden");
+
+  // Backwards compatibility: merge legacy trees_overhead if present in local/site_3d.json
+  const mergedTrees = (state.siteData.trees_ext || []).concat(state.siteData.trees_overhead || []);
+
+  buildTerrainAndGrid(state.siteData.terrain);
+  buildBuildings(state.siteData.buildings || []);
+  extTreeArr = buildPointCloud(mergedTrees, 2.3, (h) => {
+    const t = Math.max(0, Math.min(1, (h - 5) / 50));
+    return [0.14 + t * 0.25, 0.36 + t * 0.45, 0.16 + t * 0.14];
+  }, grpTrees);
+  buildSkyDome();
+  buildHorizonRibbon(state.siteData.horizon);
+  if (!mastMesh) buildAntennaAssembly();
+  else rebuildAntennaMesh();
+  rebuildPatternMesh();
+  applyLayerVisibility();
+
+  // Reset passes for the newly selected site
+  state.passes.clear();
+  state.visiblePasses.clear();
+  state.activePassId = null;
+  document.getElementById("predictList").innerHTML =
+    `<div class="muted-sm">Click Predict to preview future passes right in 3D with your current Tuning Lab settings.</div>`;
+
+  const pList = (await (await fetch(`/api/passes?site=${encodeURIComponent(siteId)}`)).json()).passes || [];
+  for (let i = 0; i < pList.length; i++) {
+    await loadPass(pList[i].id, i === 0);
+  }
+  if (!pList.length) {
+    renderPassList();
+    rebuildPassArcs();
+    rebuildSkyHeatmap();
+    updateModelCache();
+    clearActiveTelemetry();
+  }
+  applyCameraPreset("overview");
+}
+
+// ---------------------------------------------------------------------------
 // Pass List, A/B Compare, Predictor
 // ---------------------------------------------------------------------------
 function renderPassList() {
   const listEl = document.getElementById("passList");
   listEl.innerHTML = "";
   document.getElementById("passCount").textContent = `${state.passes.size} loaded`;
+  if (!state.passes.size) {
+    listEl.innerHTML = `<div class="muted-sm">No passes yet for this site. Use <b>Predict</b> below to preview upcoming passes in 3D, or click <b>+ Pass</b> to analyze a .ziq recording.</div>`;
+    renderABCompare();
+    return;
+  }
   for (const [id, p] of state.passes.entries()) {
     const item = document.createElement("div");
     item.className = `pass-item ${id === state.activePassId ? "active" : ""}`;
@@ -960,7 +1149,7 @@ function renderABCompare() {
   const bodyEl = document.getElementById("abBody");
   if (realPasses.length < 2) {
     sumEl.textContent = "Need 2+ passes";
-    bodyEl.innerHTML = "Load a second measured pass (e.g., rotated 90° or with λ/4 reflector) to see automatic Δ Gain at matched elevations.";
+    bodyEl.innerHTML = "Load a second measured pass (e.g., rotated, relocated, or with a reflector) to see automatic Δ Gain at matched elevations.";
     return;
   }
   const pA = realPasses[0];
@@ -993,7 +1182,13 @@ async function runPassPredictor() {
     const pr = await fetch("/api/predict", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tle: tleJson.tle, hours: 72, min_el: minEl, freq_mhz: tleJson.freq_mhz }),
+      body: JSON.stringify({
+        site_id: state.activeSiteId,
+        tle: tleJson.tle,
+        hours: 72,
+        min_el: minEl,
+        freq_mhz: tleJson.freq_mhz,
+      }),
     });
     const pj = await pr.json();
     if (!pr.ok || !pj.ok) throw new Error(pj.error || "Prediction failed");
@@ -1040,7 +1235,7 @@ async function runPassPredictor() {
 }
 
 // ---------------------------------------------------------------------------
-// Smooth Camera Fly-To
+// Universal Camera Presets
 // ---------------------------------------------------------------------------
 function flyCameraTo(pos, target, durMs = 550) {
   state.camAnim = {
@@ -1057,10 +1252,27 @@ function applyCameraPreset(name) {
   document.querySelectorAll("[data-cam]").forEach((b) => b.classList.toggle("active", b.dataset.cam === name));
   state.followSat = name === "follow";
   const h = state.antenna.heightFt;
-  if (name === "overview") flyCameraTo(new THREE.Vector3(220, 175, 250), new THREE.Vector3(0, 18, 0));
-  else if (name === "shed") flyCameraTo(new THREE.Vector3(-14, h + 6, 16), new THREE.Vector3(45, h + 40, -60));
-  else if (name === "top") flyCameraTo(new THREE.Vector3(0, 520, 0.1), new THREE.Vector3(0, 0, 0));
-  else if (name === "nne") flyCameraTo(new THREE.Vector3(-60, 75, 165), new THREE.Vector3(40, 26, -135));
+  const p = state.passes.get(state.activePassId);
+
+  if (name === "overview") {
+    flyCameraTo(new THREE.Vector3(220, 175, 250), new THREE.Vector3(0, 18, 0));
+  } else if (name === "antenna") {
+    const azDeg = p ? (p.peak_az_deg ?? 45) : 45;
+    const lookDir = azElToVec3(azDeg, 22, 120, h);
+    const camPos = azElToVec3((azDeg + 180) % 360, 10, 22, h + 4);
+    flyCameraTo(camPos, lookDir);
+  } else if (name === "top") {
+    flyCameraTo(new THREE.Vector3(0, 520, 0.1), new THREE.Vector3(0, 0, 0));
+  } else if (name === "peak") {
+    if (p) {
+      const pkAz = p.peak_az_deg ?? 90;
+      const pkEl = p.peak_el_deg ?? 40;
+      const oppAz = (pkAz + 180) % 360;
+      flyCameraTo(azElToVec3(oppAz, 18, 210, h + 15), azElToVec3(pkAz, pkEl * 0.6, 120, h));
+    } else {
+      flyCameraTo(new THREE.Vector3(220, 175, 250), new THREE.Vector3(0, 18, 0));
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,7 +1317,8 @@ canvas.addEventListener("pointerup", (e) => {
 // API Loaders & Init
 // ---------------------------------------------------------------------------
 async function loadPass(passId, makeActive = true) {
-  const res = await fetch(`/api/pass/${encodeURIComponent(passId)}`);
+  const qs = state.activeSiteId ? `?site=${encodeURIComponent(state.activeSiteId)}` : "";
+  const res = await fetch(`/api/pass/${encodeURIComponent(passId)}${qs}`);
   if (!res.ok) throw new Error(`Failed to load pass ${passId}`);
   const data = await res.json();
   state.passes.set(passId, data);
@@ -1118,28 +1331,12 @@ async function loadPass(passId, makeActive = true) {
 }
 
 async function init() {
-  state.siteData = await (await fetch("/api/site")).json();
-  const s = state.siteData.site;
-  const latHem = s.lat >= 0 ? "N" : "S";
-  const lonHem = s.lon >= 0 ? "E" : "W";
-  document.getElementById("siteSubtitle").textContent =
-    `${s.name} · ${Math.abs(s.lat).toFixed(4)}°${latHem}, ${Math.abs(s.lon).toFixed(4)}°${lonHem} · Ground ${s.z_ground_ft.toFixed(0)} ft`;
-
-  buildTerrainAndGrid(state.siteData.terrain);
-  buildBuildings(state.siteData.buildings);
-  extTreeArr = buildPointCloud(state.siteData.trees_ext, 2.3, (h) => {
-    const t = Math.max(0, Math.min(1, (h - 5) / 50));
-    return [0.14 + t * 0.25, 0.36 + t * 0.45, 0.16 + t * 0.14];
-  }, grpTrees);
-  ovrTreeArr = buildPointCloud(state.siteData.trees_overhead, 2.8, () => [0.35, 0.85, 0.45], grpOverhead);
-  buildSkyDome();
-  buildHorizonRibbon(state.siteData.horizon);
-  buildShedAndAntenna();
-  rebuildPatternMesh();
-  applyLayerVisibility();
-
-  const pList = (await (await fetch("/api/passes")).json()).passes || [];
-  for (let i = 0; i < pList.length; i++) await loadPass(pList[i].id, i === 0);
+  await refreshSiteList();
+  if (state.activeSiteId) {
+    await activateSite(state.activeSiteId);
+  } else {
+    document.getElementById("siteSubtitle").textContent = "No sites found — click + Site to add one.";
+  }
   resizeRenderer();
   requestAnimationFrame(animate);
 }
@@ -1150,17 +1347,35 @@ async function init() {
 function applyLayerVisibility() {
   grpBuildings.visible = state.layers.buildings;
   grpTrees.visible = state.layers.trees;
-  grpOverhead.visible = state.layers.overhead;
   grpHorizon.visible = state.layers.horizon;
   grpPattern.visible = state.layers.pattern;
   grpHeatmap.visible = state.layers.heatmap;
   grpBounce.visible = state.layers.bounce;
   grpPasses.visible = state.layers.passes;
-  fresnelCone.visible = state.layers.fresnel;
+  if (fresnelCone) fresnelCone.visible = state.layers.fresnel;
   if (!state.layers.hitMarker) grpHit.visible = false;
   document.querySelectorAll("[data-layer]").forEach((b) => b.classList.toggle("on", !!state.layers[b.dataset.layer]));
   document.querySelectorAll("[data-layer-chk]").forEach((c) => { c.checked = !!state.layers[c.dataset.layerChk]; });
 }
+
+document.getElementById("siteSelect").addEventListener("change", (e) => {
+  activateSite(e.target.value).catch((err) => {
+    console.error(err);
+    document.getElementById("siteSubtitle").textContent = `Load error: ${err.message}`;
+  });
+});
+
+document.getElementById("deleteSiteBtn").addEventListener("click", async () => {
+  const meta = state.sites.find((s) => s.id === state.activeSiteId);
+  if (!meta || meta.protected) return;
+  if (!confirm(`Delete site "${meta.name}" and all of its saved passes?`)) return;
+  const res = await fetch(`/api/sites/${encodeURIComponent(meta.id)}`, { method: "DELETE" });
+  if (res.ok) {
+    state.activeSiteId = null;
+    await refreshSiteList();
+    if (state.activeSiteId) await activateSite(state.activeSiteId);
+  }
+});
 
 document.querySelectorAll("[data-cam]").forEach((b) => b.addEventListener("click", () => applyCameraPreset(b.dataset.cam)));
 document.querySelectorAll("[data-layer]").forEach((b) => b.addEventListener("click", () => {
@@ -1173,14 +1388,12 @@ document.querySelectorAll("[data-layer-chk]").forEach((c) => c.addEventListener(
   updateActiveSatVisuals();
 }));
 
-// Layers popover
 const moreBtn = document.getElementById("moreLayersBtn");
 const moreMenu = document.getElementById("moreLayersMenu");
 moreBtn.addEventListener("click", (e) => { e.stopPropagation(); moreMenu.classList.toggle("hidden"); });
 window.addEventListener("click", () => moreMenu.classList.add("hidden"));
 moreMenu.addEventListener("click", (e) => e.stopPropagation());
 
-// Dock mode tabs
 document.querySelectorAll("[data-dock]").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("[data-dock]").forEach((x) => x.classList.remove("active"));
   b.classList.add("active");
@@ -1190,7 +1403,6 @@ document.querySelectorAll("[data-dock]").forEach((b) => b.addEventListener("clic
   requestAnimationFrame(() => chartDeck.draw(state));
 }));
 
-// Chart tabs
 document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("[data-tab]").forEach((x) => x.classList.remove("active"));
   b.classList.add("active");
@@ -1198,8 +1410,8 @@ document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click
   chartDeck.draw(state);
 }));
 
-// Playback
 function togglePlay() {
+  if (!state.activePassId) return;
   state.playing = !state.playing;
   document.getElementById("playBtn").textContent = state.playing ? "⏸" : "▶";
   state.lastFrameMs = performance.now();
@@ -1208,19 +1420,20 @@ document.getElementById("playBtn").addEventListener("click", togglePlay);
 document.getElementById("speedSelect").addEventListener("change", (e) => { state.speed = Number(e.target.value) || 15; });
 document.getElementById("timeSlider").addEventListener("input", (e) => { state.secIdx = Number(e.target.value); updateActiveSatVisuals(); });
 
-// Antenna Controls
 function syncControls() {
+  document.getElementById("ctrlAntType").value = state.antenna.antennaType;
   document.getElementById("ctrlHeight").value = state.antenna.heightFt;
   document.getElementById("ctrlPhase").value = state.antenna.phaseDeg;
   document.getElementById("ctrlBalance").value = Math.round(state.antenna.ampBalance * 100);
   document.getElementById("ctrlRot").value = state.antenna.azRotDeg;
   document.getElementById("ctrlReflector").value = state.antenna.reflector;
   document.getElementById("ctrlGround").value = state.antenna.groundType;
-  updateAntennaGeometry(); rebuildPatternMesh(); updateModelCache(); rebuildPassArcs(); updateActiveSatVisuals();
+  rebuildAntennaMesh(); rebuildPatternMesh(); updateModelCache(); rebuildPassArcs(); updateActiveSatVisuals();
 }
 
-["ctrlHeight", "ctrlPhase", "ctrlBalance", "ctrlRot", "ctrlReflector", "ctrlGround"].forEach((id) => {
+["ctrlAntType", "ctrlHeight", "ctrlPhase", "ctrlBalance", "ctrlRot", "ctrlReflector", "ctrlGround"].forEach((id) => {
   document.getElementById(id).addEventListener("input", () => {
+    state.antenna.antennaType = document.getElementById("ctrlAntType").value;
     state.antenna.heightFt = Number(document.getElementById("ctrlHeight").value);
     state.antenna.phaseDeg = Number(document.getElementById("ctrlPhase").value);
     state.antenna.ampBalance = Number(document.getElementById("ctrlBalance").value) / 100;
@@ -1228,17 +1441,19 @@ function syncControls() {
     state.antenna.reflector = document.getElementById("ctrlReflector").value;
     state.antenna.groundType = document.getElementById("ctrlGround").value;
     document.getElementById("fitBanner").classList.add("hidden");
-    updateAntennaGeometry(); rebuildPatternMesh(); updateModelCache(); rebuildPassArcs(); updateActiveSatVisuals();
+    rebuildAntennaMesh(); rebuildPatternMesh(); updateModelCache(); rebuildPassArcs(); updateActiveSatVisuals();
   });
 });
 
-document.getElementById("presetCurrentBtn").addEventListener("click", () => {
-  Object.assign(state.antenna, { heightFt: 10, reflector: "none", groundType: "winter_soil", phaseDeg: 90, ampBalance: 1.0, azRotDeg: 0 });
+document.getElementById("presetResetBtn").addEventListener("click", () => {
+  const defH = state.siteData?.site?.default_ant_agl_ft || 10;
+  Object.assign(state.antenna, { antennaType: "turnstile", heightFt: defH, reflector: "none", groundType: "average_soil", phaseDeg: 90, ampBalance: 1.0, azRotDeg: 0 });
   document.getElementById("fitBanner").classList.add("hidden");
   syncControls();
 });
 document.getElementById("presetReflectorBtn").addEventListener("click", () => {
-  Object.assign(state.antenna, { heightFt: 12, reflector: "quarter_wave", groundType: "winter_soil", phaseDeg: 90, ampBalance: 1.0, azRotDeg: 0 });
+  const defH = state.siteData?.site?.default_ant_agl_ft || 10;
+  Object.assign(state.antenna, { antennaType: "turnstile", heightFt: Math.max(defH, 12), reflector: "quarter_wave", groundType: "average_soil", phaseDeg: 90, ampBalance: 1.0, azRotDeg: 0 });
   document.getElementById("fitBanner").classList.add("hidden");
   syncControls();
 });
@@ -1252,10 +1467,8 @@ document.getElementById("autoFitBtn").addEventListener("click", () => {
   syncControls();
 });
 
-// Predictor button
 document.getElementById("predictBtn").addEventListener("click", runPassPredictor);
 
-// Collapse dock & snapshot & shortcuts
 function toggleDock() {
   const collapsed = document.getElementById("workspace").classList.toggle("dock-collapsed");
   document.getElementById("collapseDockBtn").textContent = collapsed ? "⇤" : "⇥";
@@ -1278,22 +1491,100 @@ const shortcutsModal = document.getElementById("shortcutsModal");
 document.getElementById("shortcutsBtn").addEventListener("click", () => shortcutsModal.classList.remove("hidden"));
 document.getElementById("closeShortcutsBtn").addEventListener("click", () => shortcutsModal.classList.add("hidden"));
 
-// Keyboard shortcuts
 window.addEventListener("keydown", (e) => {
   if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
   if (e.key === " ") { e.preventDefault(); togglePlay(); }
-  else if (e.key === "ArrowRight") { const p = state.passes.get(state.activePassId); if (p) { state.secIdx = Math.min(p.sec.length - 1, state.secIdx + (e.shiftKey ? 10 : 1)); updateActiveSatVisuals(); } }
-  else if (e.key === "ArrowLeft") { state.secIdx = Math.max(0, state.secIdx - (e.shiftKey ? 10 : 1)); updateActiveSatVisuals(); }
-  else if (e.key === "1") applyCameraPreset("overview");
-  else if (e.key === "2") applyCameraPreset("shed");
+  else if (e.key === "ArrowRight") {
+    const p = state.passes.get(state.activePassId);
+    if (p) { state.secIdx = Math.min(p.sec.length - 1, state.secIdx + (e.shiftKey ? 10 : 1)); updateActiveSatVisuals(); }
+  } else if (e.key === "ArrowLeft") {
+    if (state.passes.get(state.activePassId)) { state.secIdx = Math.max(0, state.secIdx - (e.shiftKey ? 10 : 1)); updateActiveSatVisuals(); }
+  } else if (e.key === "1") applyCameraPreset("overview");
+  else if (e.key === "2") applyCameraPreset("antenna");
   else if (e.key === "3") applyCameraPreset("top");
-  else if (e.key === "4") applyCameraPreset("nne");
+  else if (e.key === "4") applyCameraPreset("peak");
   else if (e.key === "5") applyCameraPreset("follow");
   else if (e.key === "f" || e.key === "F") toggleDock();
   else if (e.key === "?") shortcutsModal.classList.toggle("hidden");
   else if (e.key === "Escape") {
     document.querySelectorAll(".modal-backdrop").forEach((m) => m.classList.add("hidden"));
     hideTooltip();
+  }
+});
+
+// New Site Modal
+const newSiteModal = document.getElementById("newSiteModal");
+const newSiteStatus = document.getElementById("newSiteStatus");
+document.getElementById("openNewSiteBtn").addEventListener("click", () => {
+  newSiteStatus.classList.add("hidden");
+  newSiteModal.classList.remove("hidden");
+});
+document.getElementById("closeNewSiteBtn").addEventListener("click", () => newSiteModal.classList.add("hidden"));
+document.getElementById("cancelNewSiteBtn").addEventListener("click", () => newSiteModal.classList.add("hidden"));
+
+document.getElementById("geolocateBtn").addEventListener("click", () => {
+  if (!navigator.geolocation) {
+    newSiteStatus.className = "modal-status err";
+    newSiteStatus.textContent = "Browser geolocation unavailable. Enter latitude and longitude manually.";
+    newSiteStatus.classList.remove("hidden");
+    return;
+  }
+  newSiteStatus.className = "modal-status";
+  newSiteStatus.textContent = "Requesting browser location…";
+  newSiteStatus.classList.remove("hidden");
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      document.getElementById("newSiteLat").value = pos.coords.latitude.toFixed(6);
+      document.getElementById("newSiteLon").value = pos.coords.longitude.toFixed(6);
+      newSiteStatus.textContent = "Location populated.";
+    },
+    (err) => {
+      newSiteStatus.className = "modal-status err";
+      newSiteStatus.textContent = `Could not get location: ${err.message}`;
+    },
+    { timeout: 8000 }
+  );
+});
+
+document.getElementById("newSiteForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const submitBtn = document.getElementById("submitNewSiteBtn");
+  const source = document.getElementById("newSiteSource").value;
+  submitBtn.disabled = true;
+  newSiteStatus.className = "modal-status";
+  newSiteStatus.textContent =
+    source === "osm"
+      ? "Querying OpenStreetMap buildings & trees…"
+      : source === "usgs_lidar"
+        ? "Fetching USGS 3DEP LiDAR & FEMA buildings (this can take ~1 min)…"
+        : "Creating flat-ground site…";
+  newSiteStatus.classList.remove("hidden");
+  try {
+    const res = await fetch("/api/sites", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: document.getElementById("newSiteName").value.trim(),
+        lat: Number(document.getElementById("newSiteLat").value),
+        lon: Number(document.getElementById("newSiteLon").value),
+        ant_agl_ft: Number(document.getElementById("newSiteAntAgl").value) || 10,
+        ground_elev_ft: Number(document.getElementById("newSiteElev").value) || 0,
+        freq_mhz: Number(document.getElementById("newSiteFreq").value) || 137.9,
+        source,
+        anonymize: document.getElementById("newSiteAnonymize").checked,
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok || !d.ok) throw new Error(d.error || "Could not create site");
+    await refreshSiteList();
+    await activateSite(d.site.id);
+    newSiteStatus.textContent = `Created "${d.site.name}" (${d.site.building_count} buildings, ${d.site.tree_count} tree pts).`;
+    setTimeout(() => newSiteModal.classList.add("hidden"), 700);
+  } catch (err) {
+    newSiteStatus.className = "modal-status err";
+    newSiteStatus.textContent = `Error: ${err.message}`;
+  } finally {
+    submitBtn.disabled = false;
   }
 });
 
@@ -1349,6 +1640,7 @@ document.getElementById("analyzeForm").addEventListener("submit", async (e) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        site_id: state.activeSiteId,
         ziq_file: document.getElementById("ziqSelect").value,
         label: document.getElementById("passLabelInput").value.trim(),
         tag: document.getElementById("passTagInput").value,
@@ -1382,12 +1674,13 @@ document.getElementById("cancelEditBtn").addEventListener("click", () => editMod
 document.getElementById("editForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const pid = document.getElementById("editPassId").value;
+  const qs = state.activeSiteId ? `?site=${encodeURIComponent(state.activeSiteId)}` : "";
   const body = {
     label: document.getElementById("editLabel").value.trim(),
     tag: document.getElementById("editTag").value,
     notes: document.getElementById("editNotes").value.trim(),
   };
-  const res = await fetch(`/api/pass/${encodeURIComponent(pid)}`, {
+  const res = await fetch(`/api/pass/${encodeURIComponent(pid)}${qs}`, {
     method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   if (res.ok) {
@@ -1399,7 +1692,8 @@ document.getElementById("editForm").addEventListener("submit", async (e) => {
 document.getElementById("deletePassBtn").addEventListener("click", async () => {
   const pid = document.getElementById("editPassId").value;
   if (!confirm("Delete this saved pass JSON permanently?")) return;
-  const res = await fetch(`/api/pass/${encodeURIComponent(pid)}`, { method: "DELETE" });
+  const qs = state.activeSiteId ? `?site=${encodeURIComponent(state.activeSiteId)}` : "";
+  const res = await fetch(`/api/pass/${encodeURIComponent(pid)}${qs}`, { method: "DELETE" });
   if (res.ok) {
     state.passes.delete(pid); state.visiblePasses.delete(pid);
     if (state.activePassId === pid) state.activePassId = [...state.passes.keys()][0] || null;
@@ -1422,7 +1716,6 @@ function resizeRenderer() {
 }
 window.addEventListener("resize", resizeRenderer);
 
-// Keep 3D viewport and 2D chart canvas synced to any layout change
 if (typeof ResizeObserver === "function") {
   let resizeRaf = 0;
   const ro = new ResizeObserver(() => {
@@ -1456,7 +1749,6 @@ function animate(nowMs) {
     }
   }
 
-  // Subtle pulse on hit ring when visible
   if (grpHit.visible) {
     const s = 1.0 + 0.14 * Math.sin(nowMs * 0.006);
     hitRing.scale.set(s, s, s);

@@ -24,6 +24,9 @@ Thumbs.db
 
 # Local personal data & ad-hoc outputs
 local/
+sites/*
+!sites/demo_suburban/
+!sites/demo_suburban/**
 site_config.json
 pass_correlation.csv
 site_horizon_profile.csv

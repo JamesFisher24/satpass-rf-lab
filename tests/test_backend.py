@@ -13,6 +13,7 @@ if ROOT_DIR not in sys.path:
 
 import analyze_turnstile_pass as atp
 import build_viewer_data as bvd
+import fetch_site_data as fsd
 import turnstile_studio as ts
 
 
@@ -97,11 +98,52 @@ class TestOrbitalAndHelpers(unittest.TestCase):
             self.assertEqual(data["site"]["name"], "Unit Test Site")
             self.assertEqual(data["buildings"], [])
             self.assertEqual(data["trees_ext"], [])
+            self.assertNotIn("trees_overhead", data)
             self.assertEqual(len(data["horizon"]["bldg_el"]), 360)
             self.assertEqual(len(data["terrain"]["z_rel_ft"]), data["terrain"]["grid_n"] ** 2)
 
+    def test_osm_site_payload_builder(self):
+        lat0, lon0 = 51.5074, -0.1278
+        mock_overpass = {
+            "elements": [
+                {"type": "node", "id": 1, "lat": lat0 + 0.00018, "lon": lon0 + 0.00015},
+                {"type": "node", "id": 2, "lat": lat0 + 0.00018, "lon": lon0 + 0.00035},
+                {"type": "node", "id": 3, "lat": lat0 + 0.00030, "lon": lon0 + 0.00035},
+                {"type": "node", "id": 4, "lat": lat0 + 0.00030, "lon": lon0 + 0.00015},
+                {
+                    "type": "way",
+                    "id": 100,
+                    "nodes": [1, 2, 3, 4, 1],
+                    "tags": {"building": "house", "building:levels": "2"},
+                },
+                {
+                    "type": "node",
+                    "id": 200,
+                    "lat": lat0 - 0.00020,
+                    "lon": lon0 + 0.00010,
+                    "tags": {"natural": "tree", "height": "12"},
+                },
+            ]
+        }
+        payload = fsd.build_osm_site_payload(
+            mock_overpass,
+            lat_deg=lat0,
+            lon_deg=lon0,
+            site_name="Mock OSM Site",
+            ant_agl_ft=10.0,
+            anonymize=True,
+        )
+        self.assertEqual(payload["site"]["source"], "osm")
+        self.assertEqual(len(payload["buildings"]), 1)
+        self.assertEqual(payload["buildings"][0]["addr"], "Building #1")
+        self.assertAlmostEqual(payload["buildings"][0]["roof_peak_ft"], 21.0, places=1)
+        self.assertGreater(len(payload["trees_ext"]), 0)
+        self.assertNotIn("trees_overhead", payload)
+        self.assertGreater(max(payload["horizon"]["bldg_el"]), 5.0)
+        self.assertGreater(max(payload["horizon"]["all_el"]), 5.0)
+
     def test_simulate_realistic_pass(self):
-        with open(os.path.join(ROOT_DIR, "viewer_data", "site_3d.json"), encoding="utf-8") as f:
+        with open(os.path.join(ROOT_DIR, "sites", "demo_suburban", "site_3d.json"), encoding="utf-8") as f:
             site_data = json.load(f)
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "sim_pass.json")
@@ -119,43 +161,103 @@ class TestOrbitalAndHelpers(unittest.TestCase):
 class TestStudioServerAPI(unittest.TestCase):
     def setUp(self):
         self.cfg = {
-            "site_json": os.path.join(ROOT_DIR, "viewer_data", "site_3d.json"),
-            "passes_dir": os.path.join(ROOT_DIR, "passes"),
+            "sites_dir": os.path.join(ROOT_DIR, "sites"),
+            "default_site_id": "demo_suburban",
             "ziq_dirs": [ROOT_DIR],
+            "extra_sites": {},
         }
 
-    def test_static_pages_served(self):
+    def test_static_pages_and_lab_removed(self):
         st, body = invoke_handler(self.cfg, "GET", "/")
         self.assertEqual(st, 200)
         self.assertIn(b"SatPass RF Lab", body)
-        st, body = invoke_handler(self.cfg, "GET", "/lab.html")
-        self.assertEqual(st, 200)
-        self.assertIn(b"RF &amp; Wave Sandbox", body)
+        self.assertNotIn(b"Overhead Shed Canopy", body)
+        self.assertNotIn(b"lab.html", body)
 
-    def test_site_and_demo_pass_endpoints(self):
-        st, raw = invoke_handler(self.cfg, "GET", "/api/site")
+        st_lab, _ = invoke_handler(self.cfg, "GET", "/lab.html")
+        self.assertEqual(st_lab, 404)
+
+    def test_sites_and_demo_pass_endpoints(self):
+        st, raw = invoke_handler(self.cfg, "GET", "/api/sites")
+        self.assertEqual(st, 200)
+        data = json.loads(raw)
+        self.assertEqual(data["default_site_id"], "demo_suburban")
+        ids = [s["id"] for s in data["sites"]]
+        self.assertIn("demo_suburban", ids)
+
+        st, raw = invoke_handler(self.cfg, "GET", "/api/site?site=demo_suburban")
         self.assertEqual(st, 200)
         site = json.loads(raw)
         self.assertGreater(len(site["buildings"]), 0)
-        self.assertEqual(len(site["horizon"]["all_el"]), 360)
+        self.assertNotIn("trees_overhead", site)
 
-        st, raw = invoke_handler(self.cfg, "GET", "/api/passes")
+        st, raw = invoke_handler(self.cfg, "GET", "/api/passes?site=demo_suburban")
         self.assertEqual(st, 200)
-        passes = json.loads(raw)["passes"]
-        ids = [p["id"] for p in passes]
-        self.assertIn("demo_meteor_m2-3", ids)
+        pids = [p["id"] for p in json.loads(raw)["passes"]]
+        self.assertIn("demo_meteor_m2-3", pids)
 
-        st, raw = invoke_handler(self.cfg, "GET", "/api/pass/demo_meteor_m2-3")
+        st, raw = invoke_handler(self.cfg, "GET", "/api/pass/demo_meteor_m2-3?site=demo_suburban")
         self.assertEqual(st, 200)
         p = json.loads(raw)
         self.assertTrue(p["waterfall"]["data_b64"])
+
+    def test_create_predict_and_delete_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cfg = {
+                "sites_dir": tmp,
+                "default_site_id": "demo_suburban",
+                "ziq_dirs": [ROOT_DIR],
+                "extra_sites": {
+                    "demo_suburban": {
+                        "site_json": os.path.join(ROOT_DIR, "sites", "demo_suburban", "site_3d.json"),
+                        "passes_dir": os.path.join(ROOT_DIR, "sites", "demo_suburban", "passes"),
+                        "protected": True,
+                    }
+                },
+            }
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "POST",
+                "/api/sites",
+                {
+                    "name": "Field Test Hill",
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "ant_agl_ft": 12,
+                    "ground_elev_ft": 150,
+                    "source": "flat",
+                },
+            )
+            self.assertEqual(st, 201)
+            created = json.loads(raw)
+            self.assertTrue(created["ok"])
+            new_id = created["site"]["id"]
+            self.assertFalse(created["site"]["protected"])
+
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "POST",
+                "/api/predict",
+                {"site_id": new_id, "tle": ts.FALLBACK_M23_TLE, "hours": 48, "min_el": 15, "freq_mhz": 137.9},
+            )
+            self.assertEqual(st, 200)
+            self.assertGreater(len(json.loads(raw)["passes"]), 0)
+
+            # Protected demo site cannot be deleted
+            st, _ = invoke_handler(tmp_cfg, "DELETE", "/api/sites/demo_suburban")
+            self.assertEqual(st, 400)
+
+            # Custom site can be deleted cleanly
+            st, raw = invoke_handler(tmp_cfg, "DELETE", f"/api/sites/{new_id}")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
 
     def test_predict_endpoint(self):
         st, raw = invoke_handler(
             self.cfg,
             "POST",
             "/api/predict",
-            {"tle": ts.FALLBACK_M23_TLE, "hours": 48, "min_el": 15, "freq_mhz": 137.9},
+            {"site_id": "demo_suburban", "tle": ts.FALLBACK_M23_TLE, "hours": 48, "min_el": 15, "freq_mhz": 137.9},
         )
         self.assertEqual(st, 200)
         data = json.loads(raw)
@@ -163,10 +265,17 @@ class TestStudioServerAPI(unittest.TestCase):
         self.assertGreater(len(data["passes"]), 0)
 
     def test_path_traversal_rejected(self):
-        for bad_path in ["/api/pass/..%2Fturnstile_studio.py", "/api/pass/a/b"]:
-            st, raw = invoke_handler(self.cfg, "GET", bad_path)
-            self.assertEqual(st, 400)
-            self.assertIn("Invalid pass id", json.loads(raw)["error"])
+        for bad_path in [
+            "/api/pass/..%2Fturnstile_studio.py",
+            "/api/pass/a/b",
+            "/api/site?site=..%2Flocal",
+            "/api/passes?site=a/b",
+        ]:
+            st, _ = invoke_handler(self.cfg, "GET", bad_path)
+            self.assertEqual(st, 400, f"expected 400 for {bad_path}, got {st}")
+
+        st, _ = invoke_handler(self.cfg, "DELETE", "/api/sites/..%2Flocal")
+        self.assertEqual(st, 400)
 
         st, raw = invoke_handler(
             self.cfg,

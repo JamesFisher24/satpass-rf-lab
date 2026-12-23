@@ -15,11 +15,17 @@ const BASE_PARAMS = {
   antennaType: "turnstile",
   heightFt: 10.0,
   reflector: "none",
-  groundType: "winter_soil",
+  groundType: "average_soil",
   phaseDeg: 90,
   ampBalance: 1.0,
   azRotDeg: 0,
 };
+
+test("average_soil matches winter_soil alias", () => {
+  const a = computeAntennaResponse(45, 32, { ...BASE_PARAMS, groundType: "average_soil" }, "rhcp");
+  const w = computeAntennaResponse(45, 32, { ...BASE_PARAMS, groundType: "winter_soil" }, "rhcp");
+  assert.equal(a.db, w.db);
+});
 
 test("turnstile RHCP strongly rejects LHCP at high elevation in free space", () => {
   const fsParams = { ...BASE_PARAMS, groundType: "free_space" };
@@ -82,6 +88,30 @@ test("autoFitAntenna reduces RMS error on synthetic mismatched pass", () => {
   const res = autoFitAntenna([pass], { ...BASE_PARAMS, phaseDeg: 90, ampBalance: 1.0, azRotDeg: 0 });
   assert.ok(res.afterRms < res.beforeRms, `expected RMS improvement: ${res.beforeRms} -> ${res.afterRms}`);
   assert.ok(res.afterRms < 1.0, `expected tight fit (<1.0 dB), got ${res.afterRms}`);
+});
+
+test("autoFitAntenna supports non-turnstile antennas (120° V-dipole and QFH)", () => {
+  const trueV = { ...BASE_PARAMS, antennaType: "v_dipole_120", azRotDeg: 45, heightFt: 12 };
+  const sec = [], az = [], el = [], rel_gain_db = [], all_el = [], all_f1 = [];
+  for (let i = 0; i < 80; i++) {
+    const e = 10 + (i / 79) * 55;
+    const a = (20 + i * 2.1) % 360;
+    sec.push(i); az.push(a); el.push(e);
+    rel_gain_db.push(computeAntennaResponse(a, e, trueV, "rhcp").db + 15.0);
+    all_el.push(0); all_f1.push(0);
+  }
+  const passV = { id: "v", sec, az, el, rel_gain_db, all_el, all_f1 };
+  const resV = autoFitAntenna([passV], { ...BASE_PARAMS, antennaType: "v_dipole_120", azRotDeg: 0, heightFt: 8 });
+  assert.ok(resV.afterRms < resV.beforeRms, `V-dipole RMS did not improve: ${resV.beforeRms} -> ${resV.afterRms}`);
+
+  const trueQ = { ...BASE_PARAMS, antennaType: "qfh", heightFt: 12 };
+  const passQ = {
+    id: "q", sec, az, el,
+    rel_gain_db: sec.map((_, i) => computeAntennaResponse(az[i], el[i], trueQ, "rhcp").db + 15.0),
+    all_el, all_f1,
+  };
+  const resQ = autoFitAntenna([passQ], { ...BASE_PARAMS, antennaType: "qfh", heightFt: 8 });
+  assert.ok(resQ.afterRms <= resQ.beforeRms);
 });
 
 test("computeABComparison computes matched-elevation deltas", () => {

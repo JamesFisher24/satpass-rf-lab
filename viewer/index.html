@@ -18,17 +18,18 @@
         </div>
       </div>
 
-      <nav class="nav-switch" aria-label="Workspace pages">
-        <a class="nav-pill active" href="./">Pass Analyzer</a>
-        <a class="nav-pill" href="lab.html">RF Lab →</a>
-      </nav>
+      <div class="site-switcher" aria-label="Ground station selector">
+        <select id="siteSelect" title="Switch active ground station"></select>
+        <button class="btn-mini accent" id="openNewSiteBtn" title="Add a new station location">+ Site</button>
+        <button class="btn-icon hidden" id="deleteSiteBtn" title="Delete current custom site">🗑</button>
+      </div>
 
       <div class="toolbar-group" aria-label="Camera presets">
         <span class="group-label">Cam</span>
         <button class="btn-chip active" data-cam="overview" title="Key: 1">Overview</button>
-        <button class="btn-chip" data-cam="shed" title="Key: 2">Shed</button>
+        <button class="btn-chip" data-cam="antenna" title="Key: 2">Antenna</button>
         <button class="btn-chip" data-cam="top" title="Key: 3">Top</button>
-        <button class="btn-chip" data-cam="nne" title="Key: 4">NNE</button>
+        <button class="btn-chip" data-cam="peak" title="Key: 4">Peak</button>
         <button class="btn-chip" data-cam="follow" title="Key: 5">Follow</button>
       </div>
 
@@ -40,7 +41,6 @@
         <div class="popover-wrap">
           <button class="btn-chip" id="moreLayersBtn">Layers ▾</button>
           <div class="popover hidden" id="moreLayersMenu">
-            <label class="pop-item"><input type="checkbox" data-layer-chk="overhead" /> Overhead Shed Canopy</label>
             <label class="pop-item"><input type="checkbox" data-layer-chk="horizon" /> Horizon Curtain (360°)</label>
             <label class="pop-item"><input type="checkbox" data-layer-chk="bounce" /> Specular Bounce Ray</label>
             <label class="pop-item"><input type="checkbox" data-layer-chk="fresnel" checked /> 0.6× Fresnel Cone</label>
@@ -102,7 +102,7 @@
           </div>
 
           <div class="scrub-track">
-            <input type="range" id="timeSlider" min="0" max="586" value="318" step="1" />
+            <input type="range" id="timeSlider" min="0" max="586" value="0" step="1" />
             <div class="scrub-labels">
               <span id="scrubSec">t = 0 s</span>
               <span id="scrubUtc">—</span>
@@ -142,7 +142,7 @@
               <span class="card-meta" id="abSummary">Need 2+ passes</span>
             </div>
             <div id="abBody" class="ab-body muted-sm">
-              Load a second pass (e.g., rotated 90° or with λ/4 reflector) to see automatic Δ Gain at matched elevations.
+              Load a second measured pass (e.g., rotated, relocated, or with a reflector) to see automatic Δ Gain at matched elevations.
             </div>
           </section>
 
@@ -176,7 +176,7 @@
             </div>
 
             <div class="preset-row">
-              <button class="btn-mini" id="presetCurrentBtn">Current Shed</button>
+              <button class="btn-mini" id="presetResetBtn">Reset</button>
               <button class="btn-mini" id="presetReflectorBtn">+ λ/4 Refl</button>
               <button class="btn-mini autofit" id="autoFitBtn">✨ Auto-Fit</button>
             </div>
@@ -184,33 +184,43 @@
             <div class="fit-banner hidden" id="fitBanner"></div>
 
             <div class="control-grid">
+              <label class="ctrl-select" style="grid-column: span 2">
+                <span>Antenna Type</span>
+                <select id="ctrlAntType">
+                  <option value="turnstile" selected>Crossed Turnstile</option>
+                  <option value="v_dipole_120">120° V-Dipole</option>
+                  <option value="qfh">QFH (Quadrifilar Helix)</option>
+                  <option value="h_dipole">Horizontal Dipole</option>
+                  <option value="v_dipole">Vertical Dipole</option>
+                </select>
+              </label>
               <label class="ctrl">
                 <span>Height AGL <b id="lblHeight">10.0 ft (1.40 λ)</b></span>
-                <input type="range" id="ctrlHeight" min="2" max="35" step="0.5" value="10" />
+                <input type="range" id="ctrlHeight" min="2" max="50" step="0.5" value="10" />
               </label>
-              <label class="ctrl">
-                <span>Phasing δ <b id="lblPhase">+90° (RHCP)</b></span>
-                <input type="range" id="ctrlPhase" min="-180" max="180" step="1" value="90" />
-              </label>
-              <label class="ctrl">
-                <span>Dipole Balance α <b id="lblBalance">100%</b></span>
-                <input type="range" id="ctrlBalance" min="0" max="100" step="1" value="100" />
-              </label>
-              <label class="ctrl">
+              <label class="ctrl" id="wrapRot">
                 <span>Az Rotation <b id="lblRot">0°</b></span>
                 <input type="range" id="ctrlRot" min="0" max="359" step="1" value="0" />
               </label>
-              <label class="ctrl-select">
+              <label class="ctrl turnstile-only" id="wrapPhase">
+                <span>Phasing δ <b id="lblPhase">+90° (RHCP)</b></span>
+                <input type="range" id="ctrlPhase" min="-180" max="180" step="1" value="90" />
+              </label>
+              <label class="ctrl turnstile-only" id="wrapBalance">
+                <span>Dipole Balance α <b id="lblBalance">100%</b></span>
+                <input type="range" id="ctrlBalance" min="0" max="100" step="1" value="100" />
+              </label>
+              <label class="ctrl-select turnstile-only" id="wrapReflector">
                 <span>Reflector</span>
                 <select id="ctrlReflector">
                   <option value="none" selected>None (ground bounce)</option>
-                  <option value="quarter_wave">λ/4 Reflector (21.4 in)</option>
+                  <option value="quarter_wave">λ/4 Reflector</option>
                 </select>
               </label>
               <label class="ctrl-select">
                 <span>Ground Type</span>
                 <select id="ctrlGround">
-                  <option value="winter_soil" selected>Winter Soil (ε=13)</option>
+                  <option value="average_soil" selected>Average Soil (ε=13)</option>
                   <option value="dry_soil">Dry Soil (ε=5)</option>
                   <option value="wet_soil">Wet Soil (ε=25)</option>
                   <option value="pec">Ideal PEC Metal</option>
@@ -255,6 +265,64 @@
     </main>
   </div>
 
+  <!-- Add New Site Modal -->
+  <div class="modal-backdrop hidden" id="newSiteModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Add New Ground Station Site</h3>
+        <button class="btn-icon" id="closeNewSiteBtn">✕</button>
+      </div>
+      <form id="newSiteForm" class="modal-body">
+        <label class="field">
+          <span>Site Name</span>
+          <input type="text" id="newSiteName" placeholder="e.g., Home Backyard, Rooftop, Field Portable" required />
+        </label>
+        <div class="field-row">
+          <label class="field" style="flex:1">
+            <span>Latitude (°)</span>
+            <input type="number" id="newSiteLat" step="0.000001" min="-90" max="90" placeholder="40.0800" required />
+          </label>
+          <label class="field" style="flex:1">
+            <span>Longitude (°)</span>
+            <input type="number" id="newSiteLon" step="0.000001" min="-180" max="180" placeholder="-82.9400" required />
+          </label>
+          <button type="button" class="btn-mini accent" id="geolocateBtn" style="align-self:flex-end;height:27px">📍 Locate</button>
+        </div>
+        <div class="field-row">
+          <label class="field" style="flex:1">
+            <span>Antenna AGL (ft)</span>
+            <input type="number" id="newSiteAntAgl" step="0.5" min="1" max="150" value="10" required />
+          </label>
+          <label class="field" style="flex:1">
+            <span>Ground Elev (ft)</span>
+            <input type="number" id="newSiteElev" step="1" value="0" />
+          </label>
+          <label class="field" style="flex:1">
+            <span>Freq (MHz)</span>
+            <input type="number" id="newSiteFreq" step="0.001" value="137.900" required />
+          </label>
+        </div>
+        <label class="field">
+          <span>3D Geometry Source</span>
+          <select id="newSiteSource">
+            <option value="osm" selected>OpenStreetMap 3D (Worldwide · Fast, no extra packages)</option>
+            <option value="flat">Flat Ground (Instant · Works offline)</option>
+            <option value="usgs_lidar">USGS 3DEP LiDAR + FEMA (US only · Requires laspy[lazrs])</option>
+          </select>
+        </label>
+        <label class="pop-item" style="padding:2px 0">
+          <input type="checkbox" id="newSiteAnonymize" checked />
+          Anonymize building labels (Building #1, Building #2, …)
+        </label>
+        <div class="modal-status hidden" id="newSiteStatus"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn-mini" id="cancelNewSiteBtn">Cancel</button>
+          <button type="submit" class="btn-primary" id="submitNewSiteBtn">Create Site</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Analyze New .ziq Pass Modal -->
   <div class="modal-backdrop hidden" id="analyzeModal">
     <div class="modal">
@@ -276,16 +344,17 @@
         <div class="field-row">
           <label class="field" style="flex:1">
             <span>Pass Label (optional)</span>
-            <input type="text" id="passLabelInput" placeholder="e.g., M2-3 Rotated 90°" />
+            <input type="text" id="passLabelInput" placeholder="e.g., M2-3 Evening Pass" />
           </label>
           <label class="field" style="width:130px">
             <span>Hardware Tag</span>
             <select id="passTagInput">
               <option value="Baseline">Baseline</option>
-              <option value="Rotated 90°">Rotated 90°</option>
+              <option value="Rotated">Rotated</option>
               <option value="λ/4 Reflector">λ/4 Reflector</option>
-              <option value="Outside Shed">Outside Shed</option>
-              <option value="Retuned Pipe">Retuned Pipe</option>
+              <option value="Relocated">Relocated</option>
+              <option value="Antenna Swap">Antenna Swap</option>
+              <option value="LNA / Filter">LNA / Filter</option>
               <option value="Test">Test</option>
             </select>
           </label>
@@ -335,10 +404,11 @@
           <span>Hardware Tag</span>
           <select id="editTag">
             <option value="Baseline">Baseline</option>
-            <option value="Rotated 90°">Rotated 90°</option>
+            <option value="Rotated">Rotated</option>
             <option value="λ/4 Reflector">λ/4 Reflector</option>
-            <option value="Outside Shed">Outside Shed</option>
-            <option value="Retuned Pipe">Retuned Pipe</option>
+            <option value="Relocated">Relocated</option>
+            <option value="Antenna Swap">Antenna Swap</option>
+            <option value="LNA / Filter">LNA / Filter</option>
             <option value="Test">Test</option>
           </select>
         </label>
@@ -367,7 +437,7 @@
       <div class="modal-body shortcut-list">
         <div><kbd>Space</kbd> Play / Pause pass</div>
         <div><kbd>←</kbd> / <kbd>→</kbd> Step ±1 s (<kbd>Shift</kbd> ±10 s)</div>
-        <div><kbd>1</kbd>–<kbd>5</kbd> Camera presets (Overview, Shed, Top, NNE, Follow)</div>
+        <div><kbd>1</kbd>–<kbd>5</kbd> Camera presets (Overview, Antenna, Top, Peak, Follow)</div>
         <div><kbd>F</kbd> Collapse / Expand right dock</div>
         <div><kbd>?</kbd> Toggle this help</div>
         <div><kbd>Esc</kbd> Close modals / tooltip</div>

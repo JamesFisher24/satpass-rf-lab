@@ -1,18 +1,18 @@
 # SatPass RF Lab
 
-**Interactive 3D Satellite Pass Analyzer & Antenna RF Lab**
+**Interactive 3D Satellite Pass Analyzer & Site Obstruction Studio**
 
-Interactive 3D visualization, SGP4 pass analyzer, and electromagnetic wave sandbox for VHF weather-satellite ground stations (METEOR M2-3/M2-4, NOAA 15/18/19).
+A lightweight, local Three.js web app (no build step or CDN required) for analyzing VHF weather-satellite passes (METEOR M2-3/M2-4, NOAA 15/18/19) against real 3D neighborhood geometry across **multiple ground station locations**.
 
-It pairs two browser-based Three.js workspaces served locally from Python (no build step or CDN required):
-
-- **Pass Analyzer (`/`)**: 3D site geometry (terrain, buildings, LiDAR trees, horizon mask, sky dome), multi-pass orbital arcs colored by FSPL-normalized relative gain, live raycasted LOS & 0.6× First Fresnel Zone hit markers, synchronized 2D charts (Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar), A/B pass comparison, 72-hour upcoming pass predictor, and an antenna tuning lab with automatic parameter fitting.
-- **RF & Wave Sandbox (`/lab.html`)**: Local plane-wave lab for visualizing RHCP/LHCP/linear incoming waves, specular ground bounce and handedness flip, standing-wave current/charge animation on antenna elements, 3D radiation lobes (free space or over realistic soil/PEC), coax phasing stub calculator, and guided experiments comparing Crossed Turnstile, Horizontal/Vertical Dipoles, 120° V-Dipole, and QFH antennas.
+- **Multi-Location Site Switcher (`sites/`)**: Add and switch between any number of stations right from the header — choose **OpenStreetMap 3D** (worldwide, no extra packages), **Flat Ground** (instant, offline), or **USGS 3DEP LiDAR + FEMA** (US high-resolution point clouds).
+- **3D Obstruction & Fresnel Analysis**: Extruded buildings, tree canopy point clouds, 360° horizon curtain, live raycasted line-of-sight & 0.6× First Fresnel Zone hit markers, and color-mapped orbital pass arcs.
+- **5 Antenna Models & Auto-Fit Tuning Lab**: Compare **Crossed Turnstile** (with optional λ/4 reflector), **120° V-Dipole**, **QFH**, **Horizontal Dipole**, and **Vertical Dipole** radiation lobes and ground-bounce nulls directly against measured pass data.
+- **Synchronized 2D Charts & 72h Predictor**: Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar skyplot, A/B matched-elevation pass comparison, and 72-hour upcoming pass previews in 3D.
 
 ## Screenshots
 
 ### 3D Pass Analyzer Overview
-USGS 3DEP LiDAR neighborhood, 3D buildings & tree canopy, live ground-bounce radiation lobe, and color-mapped METEOR M2-3 orbital arc.
+Anonymized USGS 3DEP LiDAR neighborhood, 3D buildings & tree canopy, live ground-bounce radiation lobe, and color-mapped METEOR M2-3 orbital arc.
 
 ![3D Pass Analyzer Overview](photos/pass_analyzer_3d.png)
 
@@ -20,11 +20,6 @@ USGS 3DEP LiDAR neighborhood, 3D buildings & tree canopy, live ground-bounce rad
 Real-time Auto-Fit, link budget, 3D tree/building LOS hit marker, and measured vs modeled ground-bounce lobes/nulls.
 
 ![Antenna Tuning Lab and Gain vs Elevation](photos/tuning_lab_gain_el.png)
-
-### RF & Wave Sandbox (`/lab.html`)
-Interactive 3D helical RHCP wave propagation, 120° V-Dipole radiation pattern, live receiver mismatch meter, and elevation cut scope.
-
-![RF and Wave Sandbox](photos/rf_wave_sandbox.png)
 
 ## Quick Start
 
@@ -37,44 +32,42 @@ pip install -r requirements.txt
 python3 turnstile_studio.py
 ```
 
-The server opens `http://127.0.0.1:8765` with the bundled **demo station** (`viewer_data/site_3d.json`, built from anonymized public-domain USGS 3DEP LiDAR + FEMA USA Structures geometry) and a **physically simulated METEOR M2-3 LRPT pass** (`passes/demo_meteor_m2-3.json`) so you can explore both workspaces immediately with no external data.
+The server opens `http://127.0.0.1:8765` with the bundled **demo station** (`sites/demo_suburban/`, built from anonymized public-domain USGS 3DEP LiDAR + FEMA USA Structures geometry) and a **physically simulated METEOR M2-3 LRPT pass** so you can explore immediately with no external data.
 
-## Configuring Your Own Station
+## Adding Your Own Locations
 
-Keep personal coordinates, building data, and recordings out of Git by storing them in `local/` (already listed in `.gitignore`) and copying `site_config.example.json` to `site_config.json`.
+### Option 1: From the Web UI (Fastest)
+Click **+ Site** in the header, enter a name and coordinates (or click **Locate**), pick a geometry source, and hit **Create Site**:
+- **OpenStreetMap 3D (Worldwide)**: Fetches real building footprints and mapped trees via Overpass API using only the Python standard library.
+- **Flat Ground (Offline)**: Creates an instant clear-horizon station anywhere on Earth.
+- **USGS 3DEP LiDAR + FEMA (US)**: Downloads high-resolution point clouds and building footprints (requires optional `pip install "laspy[lazrs]>=2.5"`).
 
-### Option A: Flat Ground Site (No LiDAR Required)
+User-created sites are stored in `sites/<site_id>/` and are automatically **gitignored** (only `sites/demo_suburban/` is tracked in Git).
 
-Works anywhere in the world in seconds:
+### Option 2: From the CLI
 
+**OpenStreetMap 3D (Worldwide, no extra packages):**
+```bash
+python3 fetch_site_data.py --osm \
+  --lat 51.5074 --lon -0.1278 \
+  --site-name "London Station" \
+  --out-site sites/london/site_3d.json \
+  --anonymize
+```
+
+**Flat Ground (Offline):**
 ```bash
 python3 build_viewer_data.py --flat-site \
-  --site-name "My Station" \
+  --site-name "Portable Field Site" \
   --lat 37.7749 --lon -122.4194 \
   --ground-elev-ft 50 --ant-agl 12 \
-  --out-site local/site_3d.json
+  --out-site sites/field/site_3d.json
 ```
 
-### Option B: 3D Site from USGS 3DEP LiDAR + FEMA USA Structures
-
-Install the optional LiDAR dependency:
-
+**USGS 3DEP LiDAR + FEMA (US):**
 ```bash
 pip install "laspy[lazrs]>=2.5"
-```
-
-Download the USGS 3DEP EPT `.laz` tiles and FEMA building footprints for any US coordinate (uses only Python stdlib):
-
-```bash
-python3 fetch_site_data.py \
-  --lat 40.08 --lon -82.93 \
-  --radius-ft 450 \
-  --out-dir local/site_raw
-```
-
-Then build your 3D site JSON (automatically separates buildings vs trees via FEMA footprints if the USGS dataset only provides Ground + Unclassified points):
-
-```bash
+python3 fetch_site_data.py --lat 40.08 --lon -82.93 --radius-ft 450 --out-dir local/site_raw
 python3 build_viewer_data.py --site-only \
   --ept-dir local/site_raw/ept_nodes \
   --fema-json local/site_raw/fema_structures.json \
@@ -84,27 +77,16 @@ python3 build_viewer_data.py --site-only \
   --anonymize
 ```
 
-`--anonymize` replaces street addresses with generic labels (`Building #1`, `Building #2`, …). You can also add `--round-coords 2` if sharing a site bundle publicly.
-
-### Running with Your Local Data
-
+To default to a legacy `local/` folder at startup (while still keeping the Site Switcher available):
 ```bash
 python3 turnstile_studio.py --local
-```
-
-This serves `local/site_3d.json`, `local/passes/`, and scans both `local/` and the repo root for `.ziq` recordings.
-
-You can also specify explicit paths:
-
-```bash
-python3 turnstile_studio.py --site path/to/site_3d.json --passes-dir path/to/passes --ziq-dir path/to/iq
 ```
 
 ## Analyzing SatDump `.ziq` Recordings
 
 SatDump ZIQ v1 (`zstd`-compressed `int8` I/Q) files named with a UTC timestamp (`YYYY-MM-DD_HH-MM-SS_*.ziq`) can be processed two ways:
 
-1. **From the Web UI**: Click **+ Pass**, choose a `.ziq` file from the dropdown, fetch or paste a TLE, and click **Run Doppler Lock & Load**. The server fits the UTC time offset and LO drift via `iq²`/`iq⁴` carrier Doppler recovery, bakes a 96-bin waterfall, and saves the pass JSON.
+1. **From the Web UI**: Select your active site, click **+ Pass**, choose a `.ziq` file, fetch or paste a TLE, and click **Run Doppler Lock & Load**. The server fits UTC time offset and LO drift via carrier Doppler recovery, bakes a 96-bin waterfall, and saves the pass under that site.
 2. **From the CLI** (exports CSV + 4-panel PNG summary):
 
 ```bash
@@ -115,30 +97,14 @@ python3 analyze_turnstile_pass.py \
   --out-png local/outputs/turnstile_analysis.png
 ```
 
-For a standalone LiDAR obstruction plot and 360° horizon CSV:
-
-```bash
-python3 analyze_site_obstructions.py \
-  --config site_config.json \
-  --pass-csv local/outputs/pass_correlation.csv \
-  --out-csv local/outputs/site_horizon_profile.csv \
-  --out-png local/outputs/site_obstruction_analysis.png
-```
-
-## Regenerating Demo / Simulated Pass Data
+## Generating Simulated Pass Data
 
 Generate a realistic simulated METEOR M2-3 pass (ITU-R P.526 knife-edge building diffraction, soft VHF tree attenuation, correlated multipath fading, and raised-cosine OQPSK waterfall) for any `site_3d.json`:
 
 ```bash
 python3 build_viewer_data.py --sim-pass \
-  --site-json viewer_data/site_3d.json \
-  --out-pass passes/demo_meteor_m2-3.json
-```
-
-Or rebuild a fully synthetic offline site + simulated pass without downloading LiDAR:
-
-```bash
-python3 build_viewer_data.py --demo
+  --site-json sites/demo_suburban/site_3d.json \
+  --out-pass sites/demo_suburban/passes/demo_meteor_m2-3.json
 ```
 
 ## Running Tests
@@ -151,21 +117,20 @@ python3 -m unittest discover -s tests -v
 ## Project Structure
 
 ```text
-turnstile_studio.py         # Local HTTP server & REST API (/api/*)
-fetch_site_data.py          # Stdlib fetcher for USGS 3DEP LiDAR & FEMA building footprints
+turnstile_studio.py         # Local HTTP server & multi-site REST API (/api/*)
+fetch_site_data.py          # Stdlib fetcher for OpenStreetMap 3D (worldwide) & USGS/FEMA (US)
 analyze_turnstile_pass.py   # Self-contained SGP4 propagator & .ziq Doppler analyzer
 analyze_site_obstructions.py# Optional USGS LiDAR + FEMA building horizon analysis
 build_viewer_data.py        # Site/pass JSON builder (--demo, --sim-pass, --flat-site, --site-only, --pass-only)
 site_config.example.json    # Example station configuration
 viewer/
   index.html, app.js        # 3D Pass Analyzer workspace
-  lab.html, lab.js          # RF & Wave Sandbox workspace
   charts.js                 # Synchronized 2D Canvas chart deck & waterfall
-  rf_model.js               # Pure EM physics, auto-fit solver, A/B compare, colormaps
-  styles.css                # Shared dark-mode UI styling
+  rf_model.js               # Pure EM physics (5 antenna types), auto-fit solver, A/B compare
+  styles.css                # Dark-mode UI styling
   vendor/                   # Bundled Three.js r170 & OrbitControls (MIT)
-viewer_data/site_3d.json    # Bundled anonymized USGS 3DEP + FEMA demo site
-passes/demo_meteor_m2-3.json# Bundled simulated METEOR M2-3 LRPT pass
+sites/
+  demo_suburban/            # Bundled anonymized USGS 3DEP + FEMA demo site & simulated pass
 photos/                     # README screenshots
 tests/                      # Node.js physics tests & Python backend/API tests
 ```

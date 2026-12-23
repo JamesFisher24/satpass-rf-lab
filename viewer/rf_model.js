@@ -10,11 +10,12 @@ export const C_MPS = 299792458.0;
 export const EPS0 = 8.854187817e-12;
 
 export const GROUND_PARAMS = {
-  winter_soil: { epsR: 13.0, sigma: 0.005, label: "Winter Soil" },
-  dry_soil:    { epsR: 5.0,  sigma: 0.001, label: "Dry Soil" },
-  wet_soil:    { epsR: 25.0, sigma: 0.020, label: "Wet Soil" },
-  pec:         { epsR: Infinity, sigma: 0, label: "Ideal PEC" },
-  free_space:  { epsR: 1.0,  sigma: 0,     label: "Free Space (No Ground)" },
+  average_soil: { epsR: 13.0, sigma: 0.005, label: "Average Soil" },
+  winter_soil:  { epsR: 13.0, sigma: 0.005, label: "Average Soil" },
+  dry_soil:     { epsR: 5.0,  sigma: 0.001, label: "Dry Soil" },
+  wet_soil:     { epsR: 25.0, sigma: 0.020, label: "Wet Soil" },
+  pec:          { epsR: Infinity, sigma: 0, label: "Ideal PEC" },
+  free_space:   { epsR: 1.0,  sigma: 0,     label: "Free Space (No Ground)" },
 };
 
 function cMul(ar, ai, br, bi) { return [ar * br - ai * bi, ar * bi + ai * br]; }
@@ -75,7 +76,7 @@ export function computeTurnstileDetailed(azDeg, elDeg, params, freqHz = 137.9e6)
     const hLam = params.heightFt / lambdaFt;
     const ph = 4 * Math.PI * hLam * s;
     const pr = Math.cos(-ph), pi = Math.sin(-ph);
-    const g = GROUND_PARAMS[params.groundType] || GROUND_PARAMS.winter_soil;
+    const g = GROUND_PARAMS[params.groundType] || GROUND_PARAMS.average_soil;
     let gHR, gHI, gVR, gVI;
     if (!Number.isFinite(g.epsR)) {
       gHR = -1; gHI = 0; gVR = 1; gVI = 0;
@@ -203,7 +204,7 @@ export function evaluateParamsRms(passes, params) {
       const f1 = p.all_f1 && p.el[i] < p.all_f1[i];
       const w = blocked ? 0.35 : f1 ? 0.7 : 1.0;
       meas.push(m);
-      pred.push(computeTurnstileGain(p.az[i], p.el[i], params, freqHz).db);
+      pred.push(computeAntennaResponse(p.az[i], p.el[i], params, "rhcp", freqHz).db);
       weights.push(w);
     }
     if (!meas.length) continue;
@@ -245,13 +246,18 @@ export function autoFitAntenna(passes, baseParams) {
 
   const beforeRms = evaluateParamsRms(fastPasses, baseParams).rms;
 
+  const antType = baseParams.antennaType || "turnstile";
+  const isTurnstile = antType === "turnstile";
+  const hasRot = isTurnstile || antType === "v_dipole_120" || antType === "h_dipole";
+  const hasHeight = !(isTurnstile && baseParams.reflector === "quarter_wave") && baseParams.groundType !== "free_space";
+
   let best = { ...baseParams };
   let bestRms = beforeRms;
 
-  const hGrid = baseParams.reflector === "quarter_wave" ? [baseParams.heightFt] : [6, 8, 9.5, 10, 10.5, 12, 14, 16];
-  const phGrid = [-90, -60, -30, 0, 30, 60, 90];
-  const balGrid = [0.1, 0.35, 0.65, 1.0];
-  const rotGrid = [0, 30, 60, 90, 120, 150]; // 180° symmetric for balanced turnstile
+  const hGrid = hasHeight ? [6, 8, 9.5, 10, 10.5, 12, 14, 16] : [baseParams.heightFt];
+  const phGrid = isTurnstile ? [-90, -60, -30, 0, 30, 60, 90] : [baseParams.phaseDeg ?? 90];
+  const balGrid = isTurnstile ? [0.1, 0.35, 0.65, 1.0] : [baseParams.ampBalance ?? 1.0];
+  const rotGrid = hasRot ? [0, 30, 60, 90, 120, 150] : [baseParams.azRotDeg ?? 0];
 
   for (const h of hGrid) {
     for (const ph of phGrid) {
@@ -266,12 +272,15 @@ export function autoFitAntenna(passes, baseParams) {
   }
 
   // Stage 2: coordinate descent refinement
-  const steps = [
-    { key: "phaseDeg",   vals: [15, 5, 1],    min: -90, max: 90 },
-    { key: "ampBalance", vals: [0.15, 0.05, 0.02], min: 0, max: 1 },
-    { key: "azRotDeg",   vals: [15, 5, 1],    min: 0, max: 359, wrap: true },
-  ];
-  if (baseParams.reflector !== "quarter_wave") {
+  const steps = [];
+  if (isTurnstile) {
+    steps.push({ key: "phaseDeg",   vals: [15, 5, 1],    min: -90, max: 90 });
+    steps.push({ key: "ampBalance", vals: [0.15, 0.05, 0.02], min: 0, max: 1 });
+  }
+  if (hasRot) {
+    steps.push({ key: "azRotDeg",   vals: [15, 5, 1],    min: 0, max: 359, wrap: true });
+  }
+  if (hasHeight) {
     steps.push({ key: "heightFt", vals: [1.0, 0.5, 0.25], min: 2, max: 35 });
   }
 
@@ -304,10 +313,18 @@ export function autoFitAntenna(passes, baseParams) {
   const pct = finalBefore > 0 ? ((finalBefore - finalAfter) / finalBefore) * 100 : 0;
 
   let insight = "";
-  if (best.ampBalance < 0.55) insight = "Strong dipole imbalance detected (check one dipole / feed joint).";
-  else if (Math.abs(best.phaseDeg) < 40) insight = "Phasing near linear (check λ/4 coax length / velocity factor).";
-  else if (best.phaseDeg < -40) insight = "Fits LHCP better than RHCP (verify delay-line wiring sense).";
-  else insight = "RHCP phasing looks healthy; mismatch likely from local terrain/trees/shed.";
+  if (isTurnstile) {
+    if (best.ampBalance < 0.55) insight = "Strong dipole imbalance detected (check one dipole / feed joint).";
+    else if (Math.abs(best.phaseDeg) < 40) insight = "Phasing near linear (check λ/4 coax length / velocity factor).";
+    else if (best.phaseDeg < -40) insight = "Fits LHCP better than RHCP (verify delay-line wiring sense).";
+    else insight = "RHCP phasing looks healthy; residual likely from local terrain, trees, or buildings.";
+  } else if (antType === "v_dipole_120") {
+    insight = `Best fit at Az ${best.azRotDeg}° and height ${best.heightFt.toFixed(1)} ft AGL.`;
+  } else if (antType === "h_dipole") {
+    insight = `Best fit oriented at Az ${best.azRotDeg}° and ${best.heightFt.toFixed(1)} ft AGL.`;
+  } else {
+    insight = `Best height fit at ${best.heightFt.toFixed(1)} ft AGL; residual likely from local obstructions.`;
+  }
 
   return {
     params: best,
@@ -405,7 +422,7 @@ function computeFresnelGround(elRad, groundType, freqHz) {
   if (groundType === "free_space") {
     return { gHR: 0, gHI: 0, gVR: 0, gVI: 0, isFreeSpace: true };
   }
-  const g = GROUND_PARAMS[groundType] || GROUND_PARAMS.winter_soil;
+  const g = GROUND_PARAMS[groundType] || GROUND_PARAMS.average_soil;
   if (!Number.isFinite(g.epsR)) {
     return { gHR: -1, gHI: 0, gVR: 1, gVI: 0, isFreeSpace: false };
   }
@@ -482,7 +499,7 @@ export function computeAntennaResponse(azDeg, elDeg, params, waveType = "rhcp", 
     reflHR = -pr; reflHI = -pi;
     reflVR = -pr; reflVI = -pi;
   } else {
-    const fres = computeFresnelGround(el, params.groundType || "winter_soil", freqHz);
+    const fres = computeFresnelGround(el, params.groundType || "average_soil", freqHz);
     gHR = fres.gHR; gHI = fres.gHI; gVR = fres.gVR; gVI = fres.gVI;
     if (!fres.isFreeSpace) {
       const hLam = (params.heightFt ?? 10.0) / lambdaFt;

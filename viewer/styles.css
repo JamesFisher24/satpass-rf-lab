@@ -35,37 +35,15 @@ html, body {
 }
 
 .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-.nav-switch {
-  display: flex; align-items: center; gap: 2px; margin-right: auto;
-  background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px;
+.site-switcher {
+  display: flex; align-items: center; gap: 5px; margin-right: auto;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 3px 4px;
 }
-.nav-pill {
-  text-decoration: none; font-size: 11px; font-weight: 600; color: var(--muted);
-  padding: 4px 9px; border-radius: 6px; white-space: nowrap; transition: 0.14s;
+.site-switcher select {
+  border: none; background: transparent; color: var(--text); font-weight: 600;
+  font-size: 11px; max-width: 190px; padding: 2px 4px;
 }
-.nav-pill:hover { color: var(--text); background: var(--panel-alt); }
-.nav-pill.active { color: #e0f2fe; background: rgba(56, 189, 248, 0.2); border: 1px solid rgba(56, 189, 248, 0.5); }
-
-/* RF Lab Receiver Meter & Scope styles */
-.rx-meter { margin-bottom: 6px; }
-.rx-bar-track {
-  height: 10px; border-radius: 5px; background: #0a1019; border: 1px solid var(--border);
-  overflow: hidden; margin-bottom: 6px;
-}
-.rx-bar-fill {
-  height: 100%; width: 50%; border-radius: 4px;
-  background: linear-gradient(90deg, #ef4444 0%, #f59e0b 45%, #22c55e 85%, #38bdf8 100%);
-  transition: width 0.08s linear;
-}
-.rx-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
-.rx-grid > div { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 5px; display: flex; flex-direction: column; }
-.rx-grid span { font-size: 8.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.3px; }
-.rx-grid b { font-family: var(--mono); font-size: 10.5px; color: var(--text); }
-.cmp-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; font-size: 10px; color: var(--muted); }
-.cmp-row label { display: flex; align-items: center; gap: 3px; cursor: pointer; }
-.cmp-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
-.lab-canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
-.btn-mini.playing { background: rgba(34, 197, 94, 0.2); border-color: rgba(34, 197, 94, 0.6); color: #bbf7d0; }
+.site-switcher select:focus { outline: none; }
 .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
 .brand h1 { margin: 0; font-size: 13.5px; font-weight: 700; letter-spacing: 0.2px; }
 .brand-sub { font-size: 10.5px; color: var(--muted); font-family: var(--mono); }
@@ -249,27 +227,6 @@ textarea { font-family: var(--mono); font-size: 11px; resize: vertical; }
 .lb-grid > div { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; display: flex; flex-direction: column; }
 .lb-grid span { font-size: 9px; color: var(--muted); }
 .lb-grid b { font-family: var(--mono); font-size: 11px; color: var(--text); }
-
-/* Learn & Demos Pane */
-.seg-toggle { display: flex; gap: 3px; background: var(--bg); border: 1px solid var(--border); border-radius: 7px; padding: 2px; margin-bottom: 7px; }
-.seg-btn { flex: 1; font-size: 11px; padding: 4px 6px; border-radius: 5px; background: transparent; color: var(--muted); font-weight: 600; }
-.seg-btn.active { background: rgba(56, 189, 248, 0.2); border: 1px solid rgba(56, 189, 248, 0.55); color: #e0f2fe; }
-
-.learn-checks { display: flex; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--muted); margin-bottom: 7px; flex-wrap: wrap; }
-.learn-checks label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
-
-.phasor-wrap { width: 100%; height: 128px; background: #0a1019; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
-#phasorCanvas { width: 100%; height: 100%; display: block; }
-
-.demo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 7px; }
-.demo-btn { text-align: left; padding: 5px 7px; font-size: 10.5px; }
-.demo-btn.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: #e0f2fe; }
-.learn-explain { font-size: 10.5px; line-height: 1.4; color: #cbd5e1; background: var(--bg); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; padding: 6px 8px; }
-
-.coax-row { display: flex; gap: 6px; }
-.coax-row select { flex: 1; }
-.coax-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 5px; font-size: 10.5px; color: var(--muted); }
-.coax-foot label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
 
 /* Charts */
 .chart-card { display: flex; flex-direction: column; flex: 1; min-height: 295px; }

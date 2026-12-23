@@ -2,11 +2,14 @@
 """Local HTTP server for SatPass RF Lab.
 
 Serves the offline Three.js web interface from viewer/ and REST APIs for:
-  - GET    /api/site
-  - GET    /api/passes
-  - GET    /api/pass/<pass_id>
-  - PATCH  /api/pass/<pass_id>
-  - DELETE /api/pass/<pass_id>
+  - GET    /api/sites
+  - POST   /api/sites
+  - DELETE /api/sites/<site_id>
+  - GET    /api/site?site=<site_id>
+  - GET    /api/passes?site=<site_id>
+  - GET    /api/pass/<pass_id>?site=<site_id>
+  - PATCH  /api/pass/<pass_id>?site=<site_id>
+  - DELETE /api/pass/<pass_id>?site=<site_id>
   - GET    /api/ziq_files
   - GET    /api/tle?sat=<key>
   - POST   /api/predict
@@ -22,7 +25,9 @@ import math
 import mimetypes
 import os
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import urllib.error
 import urllib.parse
@@ -31,8 +36,10 @@ import webbrowser
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 VIEWER_DIR = os.path.join(ROOT_DIR, "viewer")
-SITE_JSON = os.path.join(ROOT_DIR, "viewer_data", "site_3d.json")
-PASSES_DIR = os.path.join(ROOT_DIR, "passes")
+SITES_DIR = os.path.join(ROOT_DIR, "sites")
+DEFAULT_SITE_ID = "demo_suburban"
+SITE_JSON = os.path.join(SITES_DIR, DEFAULT_SITE_ID, "site_3d.json")
+PASSES_DIR = os.path.join(SITES_DIR, DEFAULT_SITE_ID, "passes")
 
 sys.path.insert(0, ROOT_DIR)
 
@@ -63,11 +70,215 @@ ANALYZE_LOCK = threading.Lock()
 
 
 def default_studio_config():
+    extra_sites = {}
+    local_dir = os.path.join(ROOT_DIR, "local")
+    local_site = os.path.join(local_dir, "site_3d.json")
+    if os.path.isfile(local_site):
+        extra_sites["local"] = {
+            "site_json": local_site,
+            "passes_dir": os.path.join(local_dir, "passes"),
+            "protected": True,
+        }
     return {
-        "site_json": SITE_JSON,
-        "passes_dir": PASSES_DIR,
+        "sites_dir": SITES_DIR,
+        "default_site_id": DEFAULT_SITE_ID,
         "ziq_dirs": [ROOT_DIR],
+        "extra_sites": extra_sites,
     }
+
+
+def _count_passes(passes_dir: str) -> int:
+    if not os.path.isdir(passes_dir):
+        return 0
+    return sum(1 for fn in os.listdir(passes_dir) if fn.endswith(".json"))
+
+
+def _site_summary(site_id: str, site_json: str, passes_dir: str, protected: bool) -> dict:
+    with open(site_json, encoding="utf-8") as f:
+        data = json.load(f)
+    meta = data.get("site") or {}
+    return {
+        "id": site_id,
+        "name": meta.get("name", site_id),
+        "lat": meta.get("lat", 0.0),
+        "lon": meta.get("lon", 0.0),
+        "z_ground_ft": meta.get("z_ground_ft", 0.0),
+        "default_ant_agl_ft": meta.get("default_ant_agl_ft", 10.0),
+        "freq_hz": meta.get("freq_hz", 137.9e6),
+        "source": meta.get("source", "usgs_lidar"),
+        "building_count": len(data.get("buildings") or []),
+        "tree_count": (len(data.get("trees_ext") or []) + len(data.get("trees_overhead") or [])) // 3,
+        "pass_count": _count_passes(passes_dir),
+        "protected": bool(protected),
+    }
+
+
+def list_sites(cfg: dict) -> dict:
+    sites_dir = cfg.get("sites_dir", SITES_DIR)
+    extra = cfg.get("extra_sites") or {}
+    default_id = cfg.get("default_site_id", DEFAULT_SITE_ID)
+    items = []
+    seen = set()
+
+    # Include extra sites (e.g., local / custom)
+    for sid, info in extra.items():
+        sjson = info.get("site_json", "")
+        if not os.path.isfile(sjson):
+            continue
+        try:
+            items.append(_site_summary(sid, sjson, info.get("passes_dir", ""), info.get("protected", True)))
+            seen.add(sid)
+        except Exception as exc:
+            sys.stderr.write(f"[studio] skipping site {sid}: {exc}\n")
+
+    # Include directory-based sites in sites/
+    if os.path.isdir(sites_dir):
+        for sid in sorted(os.listdir(sites_dir)):
+            if sid in seen or not PASS_ID_RE.match(sid):
+                continue
+            sdir = os.path.join(sites_dir, sid)
+            sjson = os.path.join(sdir, "site_3d.json")
+            if not (os.path.isdir(sdir) and os.path.isfile(sjson)):
+                continue
+            try:
+                items.append(_site_summary(sid, sjson, os.path.join(sdir, "passes"), sid == DEFAULT_SITE_ID))
+                seen.add(sid)
+            except Exception as exc:
+                sys.stderr.write(f"[studio] skipping site {sid}: {exc}\n")
+
+    if default_id not in seen and items:
+        default_id = items[0]["id"]
+    return {"default_site_id": default_id, "sites": items}
+
+
+def resolve_site_paths(cfg: dict, site_id: str = None):
+    # Legacy single-site config fallback (if tests pass site_json/passes_dir directly)
+    if "site_json" in cfg and "sites_dir" not in cfg:
+        return (site_id or DEFAULT_SITE_ID, cfg["site_json"], cfg["passes_dir"], True)
+
+    sid = (site_id or "").strip() or cfg.get("default_site_id", DEFAULT_SITE_ID)
+    if not PASS_ID_RE.match(sid):
+        raise ValueError("Invalid site id")
+
+    extra = cfg.get("extra_sites") or {}
+    if sid in extra:
+        info = extra[sid]
+        return (sid, info["site_json"], info["passes_dir"], bool(info.get("protected", True)))
+
+    sites_dir = cfg.get("sites_dir", SITES_DIR)
+    sdir = os.path.join(sites_dir, sid)
+    real_root = os.path.realpath(sites_dir)
+    real_sdir = os.path.realpath(sdir)
+    if os.path.commonpath([real_sdir, real_root]) != real_root:
+        raise ValueError("Invalid site id")
+    return (sid, os.path.join(sdir, "site_3d.json"), os.path.join(sdir, "passes"), sid == DEFAULT_SITE_ID)
+
+
+def create_site(cfg: dict, req: dict) -> dict:
+    import build_viewer_data as bvd
+    import fetch_site_data as fsd
+
+    name = (req.get("name") or "").strip()[:80]
+    if not name:
+        raise ValueError("Site name is required.")
+    lat = float(req.get("lat"))
+    lon = float(req.get("lon"))
+    if not (-90.0 <= lat <= 90.0):
+        raise ValueError("Latitude must be between -90 and 90.")
+    if not (-180.0 <= lon <= 180.0):
+        raise ValueError("Longitude must be between -180 and 180.")
+    ant_agl_ft = max(1.0, min(150.0, float(req.get("ant_agl_ft") or 10.0)))
+    ground_elev_ft = float(req.get("ground_elev_ft") or 0.0)
+    freq_mhz = max(1.0, min(30000.0, float(req.get("freq_mhz") or 137.9)))
+    freq_hz = freq_mhz * 1e6
+    source = (req.get("source") or "osm").strip().lower()
+    anonymize = bool(req.get("anonymize", False))
+
+    if source not in ("osm", "flat", "usgs_lidar"):
+        raise ValueError(f"Unsupported site source: {source}")
+
+    sites_dir = cfg.get("sites_dir", SITES_DIR)
+    os.makedirs(sites_dir, exist_ok=True)
+    base_slug = sanitize_pass_id(name.lower()).lower()[:48] or "site"
+    site_id = base_slug
+    extra = cfg.get("extra_sites") or {}
+    k = 2
+    while os.path.exists(os.path.join(sites_dir, site_id)) or site_id in extra:
+        site_id = f"{base_slug}_{k}"
+        k += 1
+
+    sdir = os.path.join(sites_dir, site_id)
+    os.makedirs(os.path.join(sdir, "passes"), exist_ok=True)
+    site_json = os.path.join(sdir, "site_3d.json")
+    passes_dir = os.path.join(sdir, "passes")
+
+    try:
+        if source == "flat":
+            bvd.build_flat_site(
+                out_site_json=site_json,
+                site_name=name,
+                lat_deg=lat,
+                lon_deg=lon,
+                ground_elev_ft=ground_elev_ft,
+                ant_agl_ft=ant_agl_ft,
+                freq_hz=freq_hz,
+            )
+        elif source == "osm":
+            fsd.fetch_osm_site(
+                lat_deg=lat,
+                lon_deg=lon,
+                out_site_json=site_json,
+                site_name=name,
+                ant_agl_ft=ant_agl_ft,
+                ground_elev_ft=ground_elev_ft,
+                freq_hz=freq_hz,
+                anonymize=anonymize,
+            )
+        elif source == "usgs_lidar":
+            try:
+                import laspy  # noqa: F401
+            except ImportError as exc:
+                raise ValueError(
+                    "USGS LiDAR requires optional package laspy[lazrs]. "
+                    "Install it with: pip install \"laspy[lazrs]\" — or choose OpenStreetMap 3D or Flat Ground."
+                ) from exc
+            with tempfile.TemporaryDirectory(prefix="satpass_lidar_") as tmp:
+                fema_json = os.path.join(tmp, "fema_structures.json")
+                fsd.fetch_fema_buildings(lat, lon, 450.0, fema_json)
+                matches = fsd.find_ept_datasets(lat, lon)
+                if not matches:
+                    raise ValueError(f"No USGS 3DEP EPT dataset found covering ({lat:.4f}, {lon:.4f}). Try OpenStreetMap 3D.")
+                ept_dir = os.path.join(tmp, "ept_nodes")
+                fsd.fetch_ept_nodes(matches[0][0], lat, lon, 420.0, ept_dir, max_nodes=80)
+                bvd.build_site(
+                    ept_dir=ept_dir,
+                    fema_json=fema_json,
+                    out_site_json=site_json,
+                    site_name=name,
+                    ant_lat_deg=lat,
+                    ant_lon_deg=lon,
+                    ant_agl_ft=ant_agl_ft,
+                    freq_hz=freq_hz,
+                    anonymize=anonymize,
+                    max_tree_pts=22000,
+                )
+    except Exception:
+        shutil.rmtree(sdir, ignore_errors=True)
+        raise
+
+    return {"ok": True, "site": _site_summary(site_id, site_json, passes_dir, False)}
+
+
+def delete_site(cfg: dict, site_id: str) -> dict:
+    sid, _sjson, _pdir, protected = resolve_site_paths(cfg, site_id)
+    if protected:
+        raise ValueError(f"Site '{sid}' is protected and cannot be deleted.")
+    sites_dir = cfg.get("sites_dir", SITES_DIR)
+    sdir = os.path.join(sites_dir, sid)
+    if not os.path.isdir(sdir):
+        raise FileNotFoundError(f"Site '{sid}' not found.")
+    shutil.rmtree(sdir)
+    return {"ok": True, "deleted": sid}
 
 
 def _resolve_ziq_path(ziq_input: str, ziq_dirs) -> str:
@@ -508,13 +719,25 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        req_site = (qs.get("site") or [None])[0]
         cfg = self.cfg
 
+        if path == "/api/sites":
+            return self._send_json(list_sites(cfg))
+
         if path == "/api/site":
-            return self._send_file(cfg["site_json"])
+            try:
+                _sid, sjson, _pdir, _prot = resolve_site_paths(cfg, req_site)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
+            return self._send_file(sjson)
 
         if path == "/api/passes":
-            pdir = cfg["passes_dir"]
+            try:
+                _sid, _sjson, pdir, _prot = resolve_site_paths(cfg, req_site)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
             os.makedirs(pdir, exist_ok=True)
             items = []
             for fn in sorted(os.listdir(pdir)):
@@ -531,7 +754,11 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
             pid = urllib.parse.unquote(path[len("/api/pass/"):])
             if not PASS_ID_RE.match(pid):
                 return self._send_json({"error": "Invalid pass id"}, status=400)
-            return self._send_file(os.path.join(cfg["passes_dir"], f"{pid}.json"))
+            try:
+                _sid, _sjson, pdir, _prot = resolve_site_paths(cfg, req_site)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
+            return self._send_file(os.path.join(pdir, f"{pid}.json"))
 
         if path == "/api/ziq_files":
             seen = set()
@@ -553,7 +780,6 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
             return self._send_json({"files": files})
 
         if path == "/api/tle":
-            qs = urllib.parse.parse_qs(parsed.query)
             sat_key = (qs.get("sat") or ["METEOR-M2-3"])[0]
             try:
                 return self._send_json(fetch_tle_for_sat(sat_key))
@@ -567,30 +793,40 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         cfg = self.cfg
         try:
             body = self._read_json_body()
+            if parsed.path == "/api/sites":
+                return self._send_json(create_site(cfg, body), status=201)
             if parsed.path == "/api/analyze":
+                _sid, sjson, pdir, _prot = resolve_site_paths(cfg, body.get("site_id"))
                 return self._send_json(
                     analyze_new_ziq_pass(
                         body,
-                        site_json=cfg["site_json"],
-                        passes_dir=cfg["passes_dir"],
+                        site_json=sjson,
+                        passes_dir=pdir,
                         ziq_dirs=cfg["ziq_dirs"],
                     ),
                     status=200,
                 )
             if parsed.path == "/api/predict":
-                return self._send_json(predict_upcoming_passes(body, site_json=cfg["site_json"]), status=200)
+                _sid, sjson, _pdir, _prot = resolve_site_paths(cfg, body.get("site_id"))
+                return self._send_json(predict_upcoming_passes(body, site_json=sjson), status=200)
             return self._send_json({"error": "Not found"}, status=404)
         except Exception as exc:
             return self._send_json({"ok": False, "error": str(exc)}, status=400)
 
     def do_PATCH(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        req_site = (qs.get("site") or [None])[0]
         if not parsed.path.startswith("/api/pass/"):
             return self._send_json({"error": "Not found"}, status=404)
         pid = urllib.parse.unquote(parsed.path[len("/api/pass/"):])
         if not PASS_ID_RE.match(pid):
             return self._send_json({"error": "Invalid pass id"}, status=400)
-        target = os.path.join(self.cfg["passes_dir"], f"{pid}.json")
+        try:
+            _sid, _sjson, pdir, _prot = resolve_site_paths(self.cfg, req_site)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, status=400)
+        target = os.path.join(pdir, f"{pid}.json")
         if not os.path.isfile(target):
             return self._send_json({"error": "Pass not found"}, status=404)
         try:
@@ -608,12 +844,28 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        req_site = (qs.get("site") or [None])[0]
+
+        if parsed.path.startswith("/api/sites/"):
+            sid = urllib.parse.unquote(parsed.path[len("/api/sites/"):])
+            try:
+                return self._send_json(delete_site(self.cfg, sid))
+            except FileNotFoundError as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, status=404)
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, status=400)
+
         if not parsed.path.startswith("/api/pass/"):
             return self._send_json({"error": "Not found"}, status=404)
         pid = urllib.parse.unquote(parsed.path[len("/api/pass/"):])
         if not PASS_ID_RE.match(pid):
             return self._send_json({"error": "Invalid pass id"}, status=400)
-        target = os.path.join(self.cfg["passes_dir"], f"{pid}.json")
+        try:
+            _sid, _sjson, pdir, _prot = resolve_site_paths(self.cfg, req_site)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, status=400)
+        target = os.path.join(pdir, f"{pid}.json")
         if not os.path.isfile(target):
             return self._send_json({"error": "Pass not found"}, status=404)
         try:
@@ -628,38 +880,31 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true")
-    ap.add_argument("--site", default=None, help="Path to site_3d.json")
-    ap.add_argument("--passes-dir", default=None, help="Directory of pass JSON files")
+    ap.add_argument("--site", default=None, help="Path to a custom site_3d.json")
+    ap.add_argument("--passes-dir", default=None, help="Directory of pass JSON files for --site")
     ap.add_argument("--ziq-dir", default=None, action="append", help="Directory containing .ziq recordings (repeatable)")
-    ap.add_argument("--local", action="store_true", help="Use gitignored local/site_3d.json and local/passes/")
+    ap.add_argument("--local", action="store_true", help="Default to gitignored local/site_3d.json and local/passes/")
     args = ap.parse_args()
 
+    cfg = default_studio_config()
     local_dir = os.path.join(ROOT_DIR, "local")
-    if args.local:
-        site_json = args.site or os.path.join(local_dir, "site_3d.json")
-        passes_dir = args.passes_dir or os.path.join(local_dir, "passes")
-        ziq_dirs = args.ziq_dir or [local_dir, ROOT_DIR]
-    else:
-        site_json = args.site or SITE_JSON
-        passes_dir = args.passes_dir or PASSES_DIR
-        ziq_dirs = args.ziq_dir or [ROOT_DIR]
+    ziq_dirs = args.ziq_dir or ([local_dir, ROOT_DIR] if args.local else [ROOT_DIR])
+    cfg["ziq_dirs"] = [os.path.abspath(d) for d in ziq_dirs]
 
-    if not os.path.isfile(site_json):
-        sys.stderr.write(
-            f"Warning: {site_json} not found. Run 'python3 build_viewer_data.py --demo' "
-            "or 'python3 build_viewer_data.py --flat-site ...' first.\n"
-        )
+    if args.site:
+        sjson = os.path.abspath(args.site)
+        pdir = os.path.abspath(args.passes_dir or os.path.join(os.path.dirname(sjson), "passes"))
+        cfg["extra_sites"]["custom"] = {"site_json": sjson, "passes_dir": pdir, "protected": True}
+        cfg["default_site_id"] = "custom"
+    elif args.local and "local" in cfg["extra_sites"]:
+        cfg["default_site_id"] = "local"
 
     server = http.server.ThreadingHTTPServer((args.host, args.port), StudioHandler)
-    server.studio_cfg = {
-        "site_json": os.path.abspath(site_json),
-        "passes_dir": os.path.abspath(passes_dir),
-        "ziq_dirs": [os.path.abspath(d) for d in ziq_dirs],
-    }
+    server.studio_cfg = cfg
+    site_list = list_sites(cfg)
     url = f"http://{args.host}:{args.port}"
     print(f"SatPass RF Lab running at {url}")
-    print(f"  Site   : {server.studio_cfg['site_json']}")
-    print(f"  Passes : {server.studio_cfg['passes_dir']}")
+    print(f"  Sites   : {len(site_list['sites'])} available (default: {site_list['default_site_id']})")
     print("Press Ctrl+C to stop.")
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

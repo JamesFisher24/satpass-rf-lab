@@ -27,8 +27,8 @@ if ROOT_DIR not in sys.path:
 
 from analyze_turnstile_pass import SGP4NearEarth, TLE_LINE1, TLE_LINE2, parse_tle
 
-OUT_SITE_JSON = os.path.join(ROOT_DIR, "viewer_data", "site_3d.json")
-OUT_PASS_JSON = os.path.join(ROOT_DIR, "passes", "demo_meteor_m2-3.json")
+OUT_SITE_JSON = os.path.join(ROOT_DIR, "sites", "demo_suburban", "site_3d.json")
+OUT_PASS_JSON = os.path.join(ROOT_DIR, "sites", "demo_suburban", "passes", "demo_meteor_m2-3.json")
 
 DEFAULT_SITE_NAME = "Demo Station (Synthetic Site)"
 DEFAULT_LAT_DEG = 40.0
@@ -159,11 +159,10 @@ def build_flat_site(out_site_json=OUT_SITE_JSON, site_name="Flat Ground Station"
             "z_ground_ft": round(float(ground_elev_ft), 2),
             "default_ant_agl_ft": float(ant_agl_ft),
             "freq_hz": float(freq_hz),
-            "overhead_canopy_p98_ft": 0.0,
+            "source": "flat",
         },
         "buildings": [],
         "trees_ext": [],
-        "trees_overhead": [],
         "terrain": {
             "half_extent_ft": float(half_extent_ft),
             "grid_n": int(grid_n),
@@ -627,14 +626,6 @@ def build_demo_site_and_pass(out_site_json=OUT_SITE_JSON, out_pass_json=OUT_PASS
     m_keep_ext = (r_ext > 35.0) & (r_ext <= 360.0) & (te_h > 3.5)
     te_e, te_n, te_h = te_e[m_keep_ext], te_n[m_keep_ext], te_h[m_keep_ext]
 
-    # Overhead canopy near the shed
-    ov_cnt = 600
-    ov_r = 28.0 * np.sqrt(rng.uniform(0.0, 1.0, ov_cnt))
-    ov_th = rng.uniform(0.0, 2.0 * math.pi, ov_cnt)
-    ov_e = ov_r * np.cos(ov_th) - 6.0
-    ov_n = ov_r * np.sin(ov_th) + 8.0
-    ov_h = rng.uniform(22.0, 48.0, ov_cnt)
-
     # 4. Accurate 360° horizon arrays matching the synthetic geometry
     all_bldg_az = np.concatenate(bldg_az_list)
     all_bldg_el = np.concatenate(bldg_el_list)
@@ -660,11 +651,10 @@ def build_demo_site_and_pass(out_site_json=OUT_SITE_JSON, out_pass_json=OUT_PASS
             "z_ground_ft": round(z_ground, 2),
             "default_ant_agl_ft": float(ant_agl),
             "freq_hz": float(freq_hz),
-            "overhead_canopy_p98_ft": round(float(np.percentile(ov_h, 98)), 1),
+            "source": "synthetic",
         },
         "buildings": buildings_out,
         "trees_ext": downsample_veg(te_e, te_n, te_h, max_pts=8000, seed=42),
-        "trees_overhead": downsample_veg(ov_e, ov_n, ov_h, max_pts=600, seed=7),
         "terrain": {
             "half_extent_ft": float(half_extent),
             "grid_n": int(grid_n),
@@ -740,17 +730,18 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
             f"and {int(np.sum(m_veg_inf)):,} tree pts via FEMA footprints"
         )
 
-    # Distant horizon excludes immediate overhanging branches while keeping Class 6 buildings down to shed_exclude_ft.
-    veg_hz_r_min = 35.0
+    # Include all vegetation & buildings around the mast (skipping tiny 5 ft mast clearance).
+    mast_clear_ft = 5.0
     az_all = np.degrees(np.arctan2(e, n)) % 360.0
     el_all_pts = np.degrees(np.arctan2(z - z_ant, np.maximum(r, 0.1)))
     lam_ft = (299792458.0 / freq_hz) * M2FT
     r_f1_pts = np.sqrt(lam_ft * np.maximum(r, 0.1))
     f1_all_pts = np.degrees(np.arctan2(z - z_ant + 0.6 * r_f1_pts, np.maximum(r, 0.1)))
 
-    m_hz_bldg = (r >= shed_exclude_ft) & (c == 6)
+    bldg_clear_ft = max(10.0, float(shed_exclude_ft))
+    m_hz_bldg = (r >= bldg_clear_ft) & (c == 6)
     m_hz_all = m_hz_bldg | (
-        (r >= veg_hz_r_min) & (np.isin(c, [3, 4, 5]) | ((c == 1) & (h_agl > 8.0)))
+        (r >= mast_clear_ft) & (np.isin(c, [3, 4, 5]) | ((c == 1) & (h_agl > 8.0)))
     )
 
     def bin_horizon(mask):
@@ -800,11 +791,9 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
         })
 
     veg_mask = np.isin(c, [3, 4, 5]) | ((c == 1) & (h_agl > 8.0))
-    m_ext = veg_mask & (r > veg_hz_r_min) & (r <= 360.0) & (h_agl > 3.5)
-    m_ovr = np.isin(c, [1, 4, 5]) & (r <= veg_hz_r_min) & (h_agl > 10.0)
+    m_ext = veg_mask & (r >= mast_clear_ft) & (r <= 360.0) & (h_agl > 3.5)
 
     trees_ext = downsample_veg(e[m_ext], n[m_ext], h_agl[m_ext], max_pts=max_tree_pts, seed=42)
-    trees_overhead = downsample_veg(e[m_ovr], n[m_ovr], h_agl[m_ovr], max_pts=1500, seed=7) if np.any(m_ovr) else []
     terrain = build_terrain_grid(e, n, z, c, z_ground, half_extent=360.0, grid_n=57)
 
     coord_digits = round_coords if round_coords is not None else 7
@@ -816,11 +805,10 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
             "z_ground_ft": round(z_ground, 2),
             "default_ant_agl_ft": float(ant_agl_ft),
             "freq_hz": float(freq_hz),
-            "overhead_canopy_p98_ft": round(float(np.percentile(h_agl[m_ovr], 98)), 1) if np.any(m_ovr) else 0.0,
+            "source": "usgs_lidar",
         },
         "buildings": buildings_out,
         "trees_ext": trees_ext,
-        "trees_overhead": trees_overhead,
         "terrain": terrain,
         "horizon": {
             "az_deg": list(range(360)),
@@ -835,7 +823,7 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
         json.dump(site_payload, f, separators=(",", ":"))
     print(
         f"Saved {out_site_json} ({os.path.getsize(out_site_json):,} bytes): "
-        f"{len(buildings_out)} bldgs, {len(trees_ext)//3} ext tree pts, {len(trees_overhead)//3} overhead pts"
+        f"{len(buildings_out)} bldgs, {len(trees_ext)//3} tree pts"
     )
 
 
