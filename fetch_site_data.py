@@ -11,6 +11,7 @@ import argparse
 import json
 import math
 import os
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -39,13 +40,36 @@ def ll_to_3857(lat_deg: float, lon_deg: float):
     return x, y
 
 
+def build_ssl_context() -> ssl.SSLContext:
+    """Build an SSL context using certifi or standard OS CA bundles (fixes macOS Python SSL)."""
+    try:
+        import certifi
+        cafile = certifi.where()
+        if cafile and os.path.isfile(cafile):
+            return ssl.create_default_context(cafile=cafile)
+    except Exception:
+        pass
+
+    default_ca = ssl.get_default_verify_paths().cafile
+    if not (default_ca and os.path.isfile(default_ca)):
+        for candidate in (
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ):
+            if os.path.isfile(candidate):
+                return ssl.create_default_context(cafile=candidate)
+    return ssl.create_default_context()
+
+
 def _http_get_bytes(url: str, timeout: int = 30, retries: int = 3) -> bytes:
     import time
+    ctx = build_ssl_context()
     last_exc = None
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
             last_exc = exc
@@ -563,6 +587,7 @@ def fetch_osm_site(lat_deg: float, lon_deg: float, out_site_json: str, site_name
         f"out body;"
     )
     body = urllib.parse.urlencode({"data": query}).encode("utf-8")
+    ctx = build_ssl_context()
     last_exc = None
     data = None
     for url in OVERPASS_URLS:
@@ -573,7 +598,7 @@ def fetch_osm_site(lat_deg: float, lon_deg: float, out_site_json: str, site_name
                 headers={"User-Agent": USER_AGENT, "Content-Type": "application/x-www-form-urlencoded"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             break
         except Exception as exc:

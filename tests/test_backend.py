@@ -280,6 +280,16 @@ class TestStudioServerAPI(unittest.TestCase):
         st_lab, _ = invoke_handler(self.cfg, "GET", "/lab.html")
         self.assertEqual(st_lab, 404)
 
+    def test_ssl_context_and_no_heatmap_in_ui(self):
+        import ssl
+        ctx = fsd.build_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
+
+        st, body = invoke_handler(self.cfg, "GET", "/")
+        self.assertEqual(st, 200)
+        self.assertNotIn(b'data-layer="heatmap"', body)
+        self.assertIn(b'id="ctrlHeightNum"', body)
+
     def test_sites_and_demo_pass_endpoints(self):
         st, raw = invoke_handler(self.cfg, "GET", "/api/sites")
         self.assertEqual(st, 200)

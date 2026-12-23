@@ -37,7 +37,6 @@
         <button class="btn-toggle on" data-layer="buildings">Buildings</button>
         <button class="btn-toggle on" data-layer="trees">Trees</button>
         <button class="btn-toggle on" data-layer="pattern">RF Lobe</button>
-        <button class="btn-toggle" data-layer="heatmap">Heatmap</button>
         <div class="popover-wrap">
           <button class="btn-chip" id="moreLayersBtn">Layers ▾</button>
           <div class="popover hidden" id="moreLayersMenu">
@@ -200,8 +199,14 @@
                 </select>
               </label>
               <label class="ctrl">
-                <span>Height AGL <b id="lblHeight">10.0 ft (1.40 λ)</b></span>
-                <input type="range" id="ctrlHeight" min="2" max="50" step="0.5" value="10" />
+                <span>
+                  Height AGL
+                  <span class="ctrl-inline">
+                    <input type="number" id="ctrlHeightNum" class="ctrl-num" min="0.1" max="150" step="any" value="10" />
+                    <b id="lblHeight">ft (1.40 λ)</b>
+                  </span>
+                </span>
+                <input type="range" id="ctrlHeight" min="1" max="50" step="0.1" value="10" />
               </label>
               <label class="ctrl" id="wrapRot">
                 <span>Az Rotation <b id="lblRot">0°</b></span>
@@ -296,11 +301,11 @@
         <div class="field-row">
           <label class="field" style="flex:1">
             <span>Antenna AGL (<span id="lblNewAntUnit">ft</span>)</span>
-            <input type="number" id="newSiteAntAgl" step="0.5" min="1" max="150" value="10" required />
+            <input type="number" id="newSiteAntAgl" step="any" min="0.1" max="150" value="10" required />
           </label>
           <label class="field" style="flex:1">
             <span>Ground Elev (<span id="lblNewElevUnit">ft</span>)</span>
-            <input type="number" id="newSiteElev" step="1" value="0" />
+            <input type="number" id="newSiteElev" step="any" value="0" />
           </label>
           <label class="field" style="flex:1">
             <span>Freq (MHz)</span>
@@ -340,7 +345,7 @@
           <span>Recordings Folder (optional — scanned directly, no copy)</span>
           <div class="field-row">
             <input type="text" id="recordingDirInput" style="flex:1" placeholder="/path/to/SatDump/recordings or SDR++ folder" />
-            <button type="button" class="btn-mini accent" id="saveRecDirBtn">Save Folder</button>
+            <button type="button" class="btn-mini accent" id="saveRecDirBtn" style="height:27px">Save Folder</button>
           </div>
         </div>
         <div class="field-row">
@@ -348,7 +353,7 @@
             <span>IQ Recording (.ziq / .wav)</span>
             <select id="ziqSelect" required></select>
           </label>
-          <label class="field" style="width:110px">
+          <label class="field" style="flex:0 0 105px">
             <span>Freq (MHz)</span>
             <input type="number" id="freqInput" step="0.001" value="137.900" required />
           </label>
@@ -372,7 +377,7 @@
             <span>Pass Label (optional)</span>
             <input type="text" id="passLabelInput" placeholder="e.g., M2-3 Evening Pass" />
           </label>
-          <label class="field" style="width:130px">
+          <label class="field" style="flex:0 0 135px">
             <span>Hardware Tag</span>
             <select id="passTagInput">
               <option value="Baseline">Baseline</option>
@@ -402,7 +407,7 @@
               <button type="button" class="btn-mini accent" id="fetchTleBtn">Fetch TLE</button>
             </div>
           </div>
-          <textarea id="tleInput" rows="4" placeholder="METEOR M2-3&#10;1 57166U ...&#10;2 57166 ..." required></textarea>
+          <textarea id="tleInput" rows="3" placeholder="METEOR M2-3&#10;1 57166U ...&#10;2 57166 ..." required></textarea>
         </div>
         <div class="modal-status hidden" id="analyzeStatus"></div>
         <div class="modal-actions">

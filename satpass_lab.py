@@ -568,8 +568,9 @@ def fetch_tle_for_sat(sat_key: str) -> dict:
         raise ValueError(f"Unknown satellite preset: {sat_key}")
     url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={info['catnr']}&FORMAT=tle"
     try:
+        from fetch_site_data import build_ssl_context
         req = urllib.request.Request(url, headers={"User-Agent": "SatPassRFLab/1.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=6, context=build_ssl_context()) as resp:
             text = resp.read().decode("utf-8", errors="replace").strip()
         name, l1, l2 = parse_tle_block(text)
         return {

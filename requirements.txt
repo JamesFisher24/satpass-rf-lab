@@ -2,4 +2,5 @@ numpy>=1.24
 scipy>=1.10
 zstandard>=0.21
 matplotlib>=3.7
-# Optional (for USGS 3DEP LiDAR ingestion): laspy[lazrs]>=2.5
+certifi>=2024.0
+laspy[lazrs]>=2.5

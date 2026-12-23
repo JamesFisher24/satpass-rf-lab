@@ -28,13 +28,6 @@ function azElToVec3(azDeg, elDeg, radiusFt, antH = 10) {
   return new THREE.Vector3(h * Math.sin(az), antH + radiusFt * Math.sin(el), -h * Math.cos(az));
 }
 
-function angDistDeg(az1, el1, az2, el2) {
-  const a1 = az1 * DEG2RAD, e1 = el1 * DEG2RAD;
-  const a2 = az2 * DEG2RAD, e2 = el2 * DEG2RAD;
-  const cosD = Math.sin(e1) * Math.sin(e2) + Math.cos(e1) * Math.cos(e2) * Math.cos(a1 - a2);
-  return Math.acos(Math.max(-1, Math.min(1, cosD))) * (180 / Math.PI);
-}
-
 function fmtDb(v, digits = 1) {
   if (!Number.isFinite(v)) return "—";
   return `${v >= 0 ? "+" : ""}${v.toFixed(digits)} dB`;
@@ -111,7 +104,6 @@ const state = {
     trees: true,
     horizon: false,
     pattern: true,
-    heatmap: false,
     bounce: false,
     fresnel: true,
     hitMarker: true,
@@ -167,7 +159,6 @@ const grpSky = new THREE.Group();
 const grpHorizon = new THREE.Group();
 const grpAntenna = new THREE.Group();
 const grpPattern = new THREE.Group();
-const grpHeatmap = new THREE.Group();
 const grpPasses = new THREE.Group();
 const grpSat = new THREE.Group();
 const grpBounce = new THREE.Group();
@@ -175,7 +166,7 @@ const grpHit = new THREE.Group();
 
 scene.add(
   grpTerrain, grpBuildings, grpTrees,
-  grpSky, grpHorizon, grpAntenna, grpPattern, grpHeatmap,
+  grpSky, grpHorizon, grpAntenna, grpPattern,
   grpPasses, grpSat, grpBounce, grpHit
 );
 
@@ -186,7 +177,6 @@ let satMarker, losLine, fresnelCone, mastMesh, antennaMount;
 let bounceInLine, bounceOutLine, bounceRing;
 let hitRing, hitStem;
 let patternMesh = null;
-let heatmapMesh = null;
 let extTreeArr = null;
 
 // ---------------------------------------------------------------------------
@@ -587,85 +577,6 @@ function rebuildPatternMesh() {
 }
 
 // ---------------------------------------------------------------------------
-// Empirical 3D Measured Sky Heatmap
-// ---------------------------------------------------------------------------
-function rebuildSkyHeatmap() {
-  clearGroup(grpHeatmap);
-  heatmapMesh = null;
-
-  const samples = [];
-  for (const [id, p] of state.passes.entries()) {
-    if (!state.visiblePasses.has(id) || p.isPredicted) continue;
-    const step = Math.max(1, Math.floor(p.sec.length / 150));
-    const rs = smoothMedian(p.rel_gain_db, 2);
-    for (let i = 0; i < p.sec.length; i += step) {
-      if (Number.isFinite(rs[i]) && p.el[i] >= 1) {
-        samples.push({ az: p.az[i], el: p.el[i], g: rs[i] });
-      }
-    }
-  }
-  if (!samples.length) return;
-
-  const nAz = 72, nEl = 26;
-  const sigma = 8.0, cutoff = 16.0;
-  const inv2s2 = 1.0 / (2 * sigma * sigma);
-  const antH = state.antenna.heightFt;
-  const rad = SKY_RADIUS - 4.0;
-
-  const pos = new Float32Array((nAz + 1) * (nEl + 1) * 3);
-  const col = new Float32Array((nAz + 1) * (nEl + 1) * 4);
-  const validGrid = new Uint8Array((nAz + 1) * (nEl + 1));
-
-  for (let ie = 0; ie <= nEl; ie++) {
-    const el = 2 + (ie / nEl) * 86;
-    for (let ia = 0; ia <= nAz; ia++) {
-      const az = (ia / nAz) * 360;
-      const k = ie * (nAz + 1) + ia;
-      const v = azElToVec3(az, el, rad, antH);
-      pos[k * 3] = v.x; pos[k * 3 + 1] = v.y; pos[k * 3 + 2] = v.z;
-
-      let wSum = 0, gSum = 0;
-      for (let s = 0; s < samples.length; s++) {
-        const sp = samples[s];
-        const d = angDistDeg(az, el, sp.az, sp.el);
-        if (d <= cutoff) {
-          const w = Math.exp(-d * d * inv2s2);
-          wSum += w; gSum += w * sp.g;
-        }
-      }
-      if (wSum > 0.12) {
-        const gVal = gSum / wSum;
-        const [r, g, b] = gainToColorRGB(gVal);
-        const alpha = Math.min(0.62, 0.14 + 0.48 * Math.min(1, wSum / 2.2));
-        col[k * 4] = r; col[k * 4 + 1] = g; col[k * 4 + 2] = b; col[k * 4 + 3] = alpha;
-        validGrid[k] = 1;
-      }
-    }
-  }
-
-  const idxs = [];
-  for (let ie = 0; ie < nEl; ie++) {
-    for (let ia = 0; ia < nAz; ia++) {
-      const a = ie * (nAz + 1) + ia, b = a + 1, c = (ie + 1) * (nAz + 1) + ia, d = c + 1;
-      if (validGrid[a] && validGrid[b] && validGrid[c] && validGrid[d]) {
-        idxs.push(a, c, b, b, c, d);
-      }
-    }
-  }
-  if (!idxs.length) return;
-
-  const geom = new THREE.BufferGeometry();
-  geom.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-  geom.setAttribute("color", new THREE.BufferAttribute(col, 4));
-  geom.setIndex(idxs);
-
-  heatmapMesh = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, side: THREE.DoubleSide, depthWrite: false,
-  }));
-  grpHeatmap.add(heatmapMesh);
-}
-
-// ---------------------------------------------------------------------------
 // Pass Arcs in 3D
 // ---------------------------------------------------------------------------
 function rebuildPassArcs() {
@@ -802,12 +713,25 @@ function refreshPredictedPassValues() {
   }
 }
 
+function syncHeightInputs() {
+  const sliderEl = document.getElementById("ctrlHeight");
+  const numEl = document.getElementById("ctrlHeightNum");
+  const lblEl = document.getElementById("lblHeight");
+  const freqHz = state.siteData?.site?.freq_hz || 137.9e6;
+  const lamFt = (C_MPS / freqHz) * M2FT;
+  if (sliderEl) sliderEl.value = Math.max(1, Math.min(50, state.antenna.heightFt));
+  if (numEl && document.activeElement !== numEl) {
+    const val = state.unit === "m" ? state.antenna.heightFt / M2FT : state.antenna.heightFt;
+    numEl.value = Number(val.toFixed(2));
+  }
+  if (lblEl) lblEl.textContent = `${state.unit} (${(state.antenna.heightFt / lamFt).toFixed(2)} λ)`;
+}
+
 function updateModelCache() {
   refreshPredictedPassValues();
   updateAntennaControlVisibility();
   const freqHz = state.siteData?.site?.freq_hz || 137.9e6;
-  const lamFt = (C_MPS / freqHz) * M2FT;
-  document.getElementById("lblHeight").textContent = `${fmtLen(state.antenna.heightFt, state.unit === "m" ? 2 : 1)} (${(state.antenna.heightFt / lamFt).toFixed(2)} λ)`;
+  syncHeightInputs();
   const ph = state.antenna.phaseDeg;
   const polTxt = ph > 45 ? "RHCP" : ph < -45 ? "LHCP" : Math.abs(ph) < 15 ? "Linear" : "Ellip";
   document.getElementById("lblPhase").textContent = `${ph >= 0 ? "+" : ""}${ph}° (${polTxt})`;
@@ -1053,6 +977,7 @@ function updateUnitUI() {
   if (antU) antU.textContent = state.unit;
   if (elevU) elevU.textContent = state.unit;
   updateSiteSubtitle();
+  syncHeightInputs();
   updateModelCache();
   updateActiveSatVisuals();
   if (selectedBldgMesh) {
@@ -1098,7 +1023,7 @@ async function activateSite(siteId) {
     });
   }
   document.getElementById("ctrlAntType").value = state.antenna.antennaType;
-  document.getElementById("ctrlHeight").value = state.antenna.heightFt;
+  syncHeightInputs();
   document.getElementById("ctrlPhase").value = state.antenna.phaseDeg;
   document.getElementById("ctrlBalance").value = Math.round(state.antenna.ampBalance * 100);
   document.getElementById("ctrlRot").value = state.antenna.azRotDeg;
@@ -1136,7 +1061,6 @@ async function activateSite(siteId) {
   if (!pList.length) {
     renderPassList();
     rebuildPassArcs();
-    rebuildSkyHeatmap();
     updateModelCache();
     clearActiveTelemetry();
   }
@@ -1163,7 +1087,7 @@ function renderPassList() {
     chk.onclick = (e) => {
       e.stopPropagation();
       if (chk.checked) state.visiblePasses.add(id); else state.visiblePasses.delete(id);
-      rebuildPassArcs(); rebuildSkyHeatmap(); renderABCompare(); chartDeck.draw(state);
+      rebuildPassArcs(); renderABCompare(); chartDeck.draw(state);
     };
     const sw = document.createElement("span");
     sw.className = "pass-swatch"; sw.style.background = p.color || "#38bdf8";
@@ -1393,7 +1317,7 @@ async function loadPass(passId, makeActive = true) {
     state.activePassId = passId;
     state.secIdx = data.peak_sec ?? Math.floor(data.sec.length / 2);
   }
-  renderPassList(); rebuildPassArcs(); rebuildSkyHeatmap(); updateModelCache(); updateActiveSatVisuals();
+  renderPassList(); rebuildPassArcs(); updateModelCache(); updateActiveSatVisuals();
 }
 
 async function init() {
@@ -1416,7 +1340,6 @@ function applyLayerVisibility() {
   grpTrees.visible = state.layers.trees;
   grpHorizon.visible = state.layers.horizon;
   grpPattern.visible = state.layers.pattern;
-  grpHeatmap.visible = state.layers.heatmap;
   grpBounce.visible = state.layers.bounce;
   grpPasses.visible = state.layers.passes;
   if (fresnelCone) fresnelCone.visible = state.layers.fresnel;
@@ -1502,7 +1425,7 @@ document.getElementById("timeSlider").addEventListener("input", (e) => { state.s
 
 function syncControls() {
   document.getElementById("ctrlAntType").value = state.antenna.antennaType;
-  document.getElementById("ctrlHeight").value = state.antenna.heightFt;
+  syncHeightInputs();
   document.getElementById("ctrlPhase").value = state.antenna.phaseDeg;
   document.getElementById("ctrlBalance").value = Math.round(state.antenna.ampBalance * 100);
   document.getElementById("ctrlRot").value = state.antenna.azRotDeg;
@@ -1511,10 +1434,27 @@ function syncControls() {
   rebuildAntennaMesh(); rebuildPatternMesh(); updateModelCache(); rebuildPassArcs(); updateActiveSatVisuals();
 }
 
+document.getElementById("ctrlHeightNum").addEventListener("input", (e) => {
+  const raw = parseFloat(e.target.value);
+  if (!Number.isFinite(raw) || raw <= 0) return;
+  const ft = state.unit === "m" ? raw * M2FT : raw;
+  state.antenna.heightFt = Math.max(0.5, Math.min(150, ft));
+  document.getElementById("ctrlHeight").value = Math.max(1, Math.min(50, state.antenna.heightFt));
+  document.getElementById("fitBanner").classList.add("hidden");
+  rebuildAntennaMesh(); rebuildPatternMesh(); updateModelCache(); rebuildPassArcs(); updateActiveSatVisuals();
+});
+
 ["ctrlAntType", "ctrlHeight", "ctrlPhase", "ctrlBalance", "ctrlRot", "ctrlReflector", "ctrlGround"].forEach((id) => {
   document.getElementById(id).addEventListener("input", () => {
     state.antenna.antennaType = document.getElementById("ctrlAntType").value;
-    state.antenna.heightFt = Number(document.getElementById("ctrlHeight").value);
+    if (id === "ctrlHeight") {
+      state.antenna.heightFt = Number(document.getElementById("ctrlHeight").value);
+      const numEl = document.getElementById("ctrlHeightNum");
+      if (numEl) {
+        const val = state.unit === "m" ? state.antenna.heightFt / M2FT : state.antenna.heightFt;
+        numEl.value = Number(val.toFixed(2));
+      }
+    }
     state.antenna.phaseDeg = Number(document.getElementById("ctrlPhase").value);
     state.antenna.ampBalance = Number(document.getElementById("ctrlBalance").value) / 100;
     state.antenna.azRotDeg = Number(document.getElementById("ctrlRot").value);
@@ -1858,7 +1798,7 @@ document.getElementById("deletePassBtn").addEventListener("click", async () => {
     state.passes.delete(pid); state.visiblePasses.delete(pid);
     if (state.activePassId === pid) state.activePassId = [...state.passes.keys()][0] || null;
     editModal.classList.add("hidden");
-    renderPassList(); rebuildPassArcs(); rebuildSkyHeatmap(); updateModelCache(); updateActiveSatVisuals();
+    renderPassList(); rebuildPassArcs(); updateModelCache(); updateActiveSatVisuals();
   }
 });
 

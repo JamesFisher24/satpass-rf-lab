@@ -223,8 +223,13 @@ textarea { font-family: var(--mono); font-size: 11px; resize: vertical; }
 .fit-banner { margin-bottom: 7px; padding: 6px 8px; border-radius: 6px; font-size: 10.5px; font-family: var(--mono); background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.45); color: #bbf7d0; line-height: 1.35; }
 .control-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
 .ctrl { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--muted); }
-.ctrl span { display: flex; justify-content: space-between; gap: 4px; }
+.ctrl span { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
 .ctrl b { font-family: var(--mono); font-size: 10px; color: var(--text); }
+.ctrl-inline { display: inline-flex; align-items: center; gap: 4px; }
+.ctrl-num {
+  width: 56px; padding: 1px 4px !important; font-size: 10px !important;
+  font-family: var(--mono) !important; text-align: right;
+}
 .ctrl input[type="range"] { width: 100%; accent-color: var(--accent); margin: 2px 0; }
 .ctrl-select { display: flex; flex-direction: column; gap: 2px; font-size: 10px; color: var(--muted); }
 .model-note { margin-top: 6px; font-size: 10px; color: var(--muted); font-family: var(--mono); line-height: 1.3; }
@@ -246,13 +251,22 @@ textarea { font-family: var(--mono); font-size: 11px; resize: vertical; }
 
 /* Modals */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 14, 0.72); display: flex; align-items: center; justify-content: center; z-index: 60; backdrop-filter: blur(4px); }
-.modal { width: min(510px, 92vw); background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); overflow: hidden; }
+.modal {
+  width: min(560px, 94vw);
+  max-height: 90vh;
+  display: flex; flex-direction: column;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6); overflow: hidden;
+}
 .modal-sm { width: min(390px, 92vw); }
-.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px; border-bottom: 1px solid var(--border); }
+.modal-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .modal-head h3 { margin: 0; font-size: 13.5px; }
-.modal-body { display: flex; flex-direction: column; gap: 9px; padding: 13px 14px; }
-.field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
-.field-row { display: flex; gap: 8px; }
+.modal-body { display: flex; flex-direction: column; gap: 9px; padding: 13px 14px; overflow-y: auto; min-height: 0; }
+.field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); min-width: 0; }
+.field select, .field input[type="text"], .field input[type="number"], .field textarea { width: 100%; min-width: 0; max-width: 100%; }
+.field-row { display: flex; gap: 8px; align-items: flex-end; min-width: 0; }
+.field-row > * { min-width: 0; }
+.field-row > button { flex-shrink: 0; white-space: nowrap; }
 .field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .tle-fetch { display: flex; gap: 5px; align-items: center; }
 .modal-status { padding: 7px 9px; border-radius: 7px; font-size: 11px; background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.4); color: #bae6fd; }
@@ -264,6 +278,10 @@ textarea { font-family: var(--mono); font-size: 11px; resize: vertical; }
 kbd { font-family: var(--mono); font-size: 10.5px; background: var(--bg); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; padding: 1px 5px; color: #e2e8f0; margin-right: 4px; }
 
 .hidden { display: none !important; }
+
+@media (max-width: 560px) {
+  .field-row { flex-wrap: wrap; }
+}
 
 @media (max-width: 980px) {
   html, body { overflow: auto; }
