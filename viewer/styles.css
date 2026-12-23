@@ -93,6 +93,13 @@ button { font-family: var(--font); cursor: pointer; border: 1px solid transparen
 }
 .pop-item { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--text); cursor: pointer; padding: 2px 4px; border-radius: 5px; }
 .pop-item:hover { background: var(--panel-alt); }
+.pop-sep { height: 1px; background: var(--border); margin: 3px 2px; }
+.pop-action {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  text-align: left; font-size: 11.5px; color: #bae6fd;
+  background: transparent; border: none; padding: 4px 5px; border-radius: 5px;
+}
+.pop-action:hover { background: var(--panel-alt); color: var(--text); }
 
 /* Main Split Workspace */
 .workspace {

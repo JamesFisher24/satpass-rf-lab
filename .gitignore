@@ -28,6 +28,7 @@ sites/*
 !sites/demo_suburban/
 !sites/demo_suburban/**
 site_config.json
+studio_settings.json
 pass_correlation.csv
 site_horizon_profile.csv
 pass_analysis.png

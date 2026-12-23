@@ -1073,9 +1073,37 @@ async function activateSite(siteId) {
   const s = state.siteData.site;
   updateSiteSubtitle();
 
-  // Sync default antenna height to site config
-  state.antenna.heightFt = Number(s.default_ant_agl_ft || 10);
+  // Restore saved per-site antenna profile if present, otherwise use defaults
+  const savedAnt = s.antenna;
+  if (savedAnt && typeof savedAnt === "object") {
+    const gt = savedAnt.groundType === "winter_soil" ? "average_soil" : (savedAnt.groundType || "average_soil");
+    Object.assign(state.antenna, {
+      antennaType: savedAnt.antennaType || "turnstile",
+      heightFt: Number(savedAnt.heightFt ?? s.default_ant_agl_ft ?? 10),
+      reflector: savedAnt.reflector === "quarter_wave" ? "quarter_wave" : "none",
+      groundType: gt,
+      phaseDeg: Number(savedAnt.phaseDeg ?? 90),
+      ampBalance: Number(savedAnt.ampBalance ?? 1.0),
+      azRotDeg: Number(savedAnt.azRotDeg ?? 0),
+    });
+  } else {
+    Object.assign(state.antenna, {
+      antennaType: "turnstile",
+      heightFt: Number(s.default_ant_agl_ft || 10),
+      reflector: "none",
+      groundType: "average_soil",
+      phaseDeg: 90,
+      ampBalance: 1.0,
+      azRotDeg: 0,
+    });
+  }
+  document.getElementById("ctrlAntType").value = state.antenna.antennaType;
   document.getElementById("ctrlHeight").value = state.antenna.heightFt;
+  document.getElementById("ctrlPhase").value = state.antenna.phaseDeg;
+  document.getElementById("ctrlBalance").value = Math.round(state.antenna.ampBalance * 100);
+  document.getElementById("ctrlRot").value = state.antenna.azRotDeg;
+  document.getElementById("ctrlReflector").value = state.antenna.reflector;
+  document.getElementById("ctrlGround").value = state.antenna.groundType;
   document.getElementById("fitBanner").classList.add("hidden");
 
   // Backwards compatibility: merge legacy trees_overhead if present in local/site_3d.json
@@ -1123,7 +1151,7 @@ function renderPassList() {
   listEl.innerHTML = "";
   document.getElementById("passCount").textContent = `${state.passes.size} loaded`;
   if (!state.passes.size) {
-    listEl.innerHTML = `<div class="muted-sm">No passes yet for this site. Use <b>Predict</b> below to preview upcoming passes in 3D, or click <b>+ Pass</b> to analyze a .ziq recording.</div>`;
+    listEl.innerHTML = `<div class="muted-sm">No passes yet for this site. Use <b>Predict</b> below to preview upcoming passes in 3D, or click <b>+ Pass</b> to analyze a .ziq / .wav recording.</div>`;
     renderABCompare();
     return;
   }
@@ -1144,9 +1172,10 @@ function renderPassList() {
     info.className = "pass-info";
     const tagCls = p.isPredicted ? "pass-tag pred" : "pass-tag";
     const tagTxt = p.isPredicted ? "Preview" : (p.tag || "");
+    const dopTxt = p.doppler_rms_hz != null ? `Dop ${p.doppler_rms_hz} Hz` : "Filename UTC";
     const stats = p.isPredicted
       ? `Max ${p.max_el_deg}° · ${p.direction || ""} · Live model`
-      : `Max ${p.max_el_deg}° · Peak ${fmtDb(p.peak_snr_db)} · Dop ${p.doppler_rms_hz} Hz`;
+      : `Max ${p.max_el_deg}° · Peak ${fmtDb(p.peak_snr_db)} · ${dopTxt}`;
     info.innerHTML =
       `<div class="pass-name"><span>${escapeHtml(p.label)}</span>${tagTxt ? `<span class="${tagCls}">${escapeHtml(tagTxt)}</span>` : ""}</div>` +
       `<div class="pass-stats">${escapeHtml(stats)}</div>`;
@@ -1432,6 +1461,19 @@ moreBtn.addEventListener("click", (e) => { e.stopPropagation(); moreMenu.classLi
 window.addEventListener("click", () => moreMenu.classList.add("hidden"));
 moreMenu.addEventListener("click", (e) => e.stopPropagation());
 
+function triggerHorizonExport(fmt) {
+  if (!state.activeSiteId) return;
+  const a = document.createElement("a");
+  a.href = `/api/site/horizon?site=${encodeURIComponent(state.activeSiteId)}&format=${encodeURIComponent(fmt)}`;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  moreMenu.classList.add("hidden");
+}
+document.getElementById("exportHorizonCsvBtn").addEventListener("click", () => triggerHorizonExport("csv"));
+document.getElementById("exportHorizonMaskBtn").addEventListener("click", () => triggerHorizonExport("mask"));
+
 document.querySelectorAll("[data-dock]").forEach((b) => b.addEventListener("click", () => {
   document.querySelectorAll("[data-dock]").forEach((x) => x.classList.remove("active"));
   b.classList.add("active");
@@ -1503,6 +1545,33 @@ document.getElementById("autoFitBtn").addEventListener("click", () => {
   fb.textContent = res.summaryText;
   fb.classList.remove("hidden");
   syncControls();
+});
+
+document.getElementById("saveSiteAntBtn").addEventListener("click", async () => {
+  if (!state.activeSiteId) return;
+  const btn = document.getElementById("saveSiteAntBtn");
+  const fb = document.getElementById("fitBanner");
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/site?site=${encodeURIComponent(state.activeSiteId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ antenna: state.antenna }),
+    });
+    const d = await res.json();
+    if (!res.ok || !d.ok) throw new Error(d.error || "Could not save antenna profile");
+    if (state.siteData?.site) {
+      state.siteData.site.antenna = d.site.antenna;
+      state.siteData.site.default_ant_agl_ft = d.site.default_ant_agl_ft;
+    }
+    fb.textContent = `Saved antenna profile to "${state.siteData?.site?.name || state.activeSiteId}".`;
+    fb.classList.remove("hidden");
+  } catch (err) {
+    fb.textContent = `Save failed: ${err.message}`;
+    fb.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 document.getElementById("predictBtn").addEventListener("click", runPassPredictor);
@@ -1644,25 +1713,58 @@ document.getElementById("newSiteForm").addEventListener("submit", async (e) => {
 // Analyze Modal
 const analyzeModal = document.getElementById("analyzeModal");
 const statusBox = document.getElementById("analyzeStatus");
-async function openAnalyzeModal() {
-  statusBox.classList.add("hidden");
-  analyzeModal.classList.remove("hidden");
+async function refreshRecordingList() {
   const sel = document.getElementById("ziqSelect");
-  sel.innerHTML = `<option value="">Loading .ziq files…</option>`;
+  const dirInput = document.getElementById("recordingDirInput");
+  sel.innerHTML = `<option value="">Loading recordings…</option>`;
   try {
     const d = await (await fetch("/api/ziq_files")).json();
+    if (dirInput && Array.isArray(d.recording_dirs)) {
+      dirInput.value = d.recording_dirs[0] || "";
+    }
     sel.innerHTML = "";
     for (const f of d.files || []) {
       const opt = document.createElement("option");
-      opt.value = f.name; opt.textContent = `${f.name} (${f.size_mb} MB)`;
+      opt.value = f.path || f.name;
+      opt.textContent = f.folder ? `${f.name} (${f.size_mb} MB · ${f.folder})` : `${f.name} (${f.size_mb} MB)`;
       sel.appendChild(opt);
     }
-    if (!sel.options.length) sel.innerHTML = `<option value="">No .ziq files found</option>`;
+    if (!sel.options.length) sel.innerHTML = `<option value="">No .ziq / .wav files found</option>`;
   } catch { sel.innerHTML = `<option value="">Error loading files</option>`; }
+}
+async function openAnalyzeModal() {
+  statusBox.classList.add("hidden");
+  analyzeModal.classList.remove("hidden");
+  await refreshRecordingList();
 }
 document.getElementById("openAnalyzeBtn").addEventListener("click", openAnalyzeModal);
 document.getElementById("closeAnalyzeBtn").addEventListener("click", () => analyzeModal.classList.add("hidden"));
 document.getElementById("cancelAnalyzeBtn").addEventListener("click", () => analyzeModal.classList.add("hidden"));
+
+document.getElementById("saveRecDirBtn").addEventListener("click", async () => {
+  const val = document.getElementById("recordingDirInput").value.trim();
+  const btn = document.getElementById("saveRecDirBtn");
+  btn.disabled = true;
+  statusBox.className = "modal-status";
+  statusBox.textContent = "Saving recordings folder…";
+  statusBox.classList.remove("hidden");
+  try {
+    const res = await fetch("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recording_dirs: val ? [val] : [] }),
+    });
+    const d = await res.json();
+    if (!res.ok || !d.ok) throw new Error(d.error || "Could not save folder");
+    await refreshRecordingList();
+    statusBox.textContent = val ? `Scanning folder: ${val}` : "Cleared custom recordings folder.";
+  } catch (err) {
+    statusBox.className = "modal-status err";
+    statusBox.textContent = `Folder error: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 document.getElementById("fetchTleBtn").addEventListener("click", async () => {
   const satKey = document.getElementById("tleSatSelect").value;
@@ -1674,6 +1776,7 @@ document.getElementById("fetchTleBtn").addEventListener("click", async () => {
     if (!d.ok) throw new Error(d.error || "Fetch failed");
     document.getElementById("tleInput").value = d.tle;
     if (d.freq_mhz) document.getElementById("freqInput").value = d.freq_mhz.toFixed(3);
+    document.getElementById("passModeInput").value = satKey.startsWith("NOAA") ? "noaa_apt" : "meteor_lrpt";
     statusBox.textContent = d.warning || `Fetched live ${d.name} TLE from ${d.source}.`;
   } catch (err) {
     statusBox.className = "modal-status err";
@@ -1686,7 +1789,7 @@ document.getElementById("analyzeForm").addEventListener("submit", async (e) => {
   const submitBtn = document.getElementById("submitAnalyzeBtn");
   submitBtn.disabled = true;
   statusBox.className = "modal-status";
-  statusBox.textContent = "Decompressing .ziq, baking waterfall & locking SGP4 Doppler (~10–15 s)…";
+  statusBox.textContent = "Processing IQ recording, baking waterfall & fitting SGP4 Doppler (~10–15 s)…";
   statusBox.classList.remove("hidden");
   try {
     const res = await fetch("/api/analyze", {
@@ -1695,6 +1798,8 @@ document.getElementById("analyzeForm").addEventListener("submit", async (e) => {
       body: JSON.stringify({
         site_id: state.activeSiteId,
         ziq_file: document.getElementById("ziqSelect").value,
+        mode: document.getElementById("passModeInput").value,
+        start_utc: document.getElementById("passStartUtcInput").value.trim(),
         label: document.getElementById("passLabelInput").value.trim(),
         tag: document.getElementById("passTagInput").value,
         notes: document.getElementById("passNotesInput").value.trim(),
@@ -1705,7 +1810,9 @@ document.getElementById("analyzeForm").addEventListener("submit", async (e) => {
     const d = await res.json();
     if (!res.ok || !d.ok) throw new Error(d.error || "Analysis failed");
     await loadPass(d.pass_id, true);
-    statusBox.textContent = `Loaded ${d.summary.label} (Doppler RMS ${d.summary.doppler_rms_hz} Hz)`;
+    statusBox.textContent = d.summary.doppler_locked === false
+      ? `Loaded ${d.summary.label} (Filename UTC)`
+      : `Loaded ${d.summary.label} (Doppler RMS ${d.summary.doppler_rms_hz} Hz)`;
     setTimeout(() => analyzeModal.classList.add("hidden"), 800);
   } catch (err) {
     statusBox.className = "modal-status err";

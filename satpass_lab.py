@@ -6,11 +6,15 @@ Serves the offline Three.js web interface from viewer/ and REST APIs for:
   - POST   /api/sites
   - DELETE /api/sites/<site_id>
   - GET    /api/site?site=<site_id>
+  - PATCH  /api/site?site=<site_id>
+  - GET    /api/site/horizon?site=<site_id>&format=csv|mask&layer=all|bldg
   - GET    /api/passes?site=<site_id>
   - GET    /api/pass/<pass_id>?site=<site_id>
   - PATCH  /api/pass/<pass_id>?site=<site_id>
   - DELETE /api/pass/<pass_id>?site=<site_id>
-  - GET    /api/ziq_files
+  - GET    /api/settings
+  - PATCH  /api/settings
+  - GET    /api/ziq_files  (alias: /api/recordings)
   - GET    /api/tle?sat=<key>
   - POST   /api/predict
   - POST   /api/analyze
@@ -40,6 +44,11 @@ SITES_DIR = os.path.join(ROOT_DIR, "sites")
 DEFAULT_SITE_ID = "demo_suburban"
 SITE_JSON = os.path.join(SITES_DIR, DEFAULT_SITE_ID, "site_3d.json")
 PASSES_DIR = os.path.join(SITES_DIR, DEFAULT_SITE_ID, "passes")
+SETTINGS_JSON = os.path.join(ROOT_DIR, "studio_settings.json")
+RECORDING_EXTS = (".ziq", ".wav")
+VALID_ANTENNA_TYPES = {"turnstile", "v_dipole_120", "qfh", "h_dipole", "v_dipole"}
+VALID_GROUND_TYPES = {"average_soil", "dry_soil", "wet_soil", "pec", "free_space"}
+VALID_SIGNAL_MODES = {"meteor_lrpt", "noaa_apt", "generic_nb"}
 
 sys.path.insert(0, ROOT_DIR)
 
@@ -83,8 +92,82 @@ def default_studio_config():
         "sites_dir": SITES_DIR,
         "default_site_id": DEFAULT_SITE_ID,
         "ziq_dirs": [ROOT_DIR],
+        "settings_json": SETTINGS_JSON,
         "extra_sites": extra_sites,
     }
+
+
+def load_settings(cfg: dict) -> dict:
+    """Load persisted local settings (e.g., extra recording_dirs)."""
+    path = cfg.get("settings_json", SETTINGS_JSON)
+    raw = {}
+    if path and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f) or {}
+        except Exception as exc:
+            sys.stderr.write(f"[satpass] could not read settings {path}: {exc}\n")
+    dirs = []
+    seen = set()
+    for d in raw.get("recording_dirs") or []:
+        if not isinstance(d, str):
+            continue
+        expanded = os.path.abspath(os.path.expanduser(d.strip()))
+        if not expanded or not os.path.isdir(expanded):
+            continue
+        rp = os.path.realpath(expanded)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        dirs.append(expanded)
+    return {"recording_dirs": dirs}
+
+
+def save_settings(cfg: dict, patch: dict) -> dict:
+    """Validate and save local studio settings without copying recordings."""
+    path = cfg.get("settings_json", SETTINGS_JSON)
+    current = load_settings(cfg)
+    if "recording_dirs" in patch:
+        raw_dirs = patch["recording_dirs"]
+        if not isinstance(raw_dirs, list):
+            raise ValueError("recording_dirs must be a list of directory paths.")
+        clean_dirs = []
+        seen = set()
+        for item in raw_dirs:
+            if not isinstance(item, str):
+                raise ValueError("Each recording directory must be a string.")
+            s = item.strip()
+            if not s:
+                continue
+            expanded = os.path.abspath(os.path.expanduser(s))
+            if not os.path.isdir(expanded):
+                raise ValueError(f"Directory not found: {s}")
+            rp = os.path.realpath(expanded)
+            if rp in seen:
+                continue
+            seen.add(rp)
+            clean_dirs.append(expanded)
+        current["recording_dirs"] = clean_dirs
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(current, f, indent=2)
+    return current
+
+
+def _effective_recording_dirs(cfg: dict) -> list:
+    out = []
+    seen = set()
+    for d in list(cfg.get("ziq_dirs") or [ROOT_DIR]) + load_settings(cfg)["recording_dirs"]:
+        if not d:
+            continue
+        ad = os.path.abspath(d)
+        rp = os.path.realpath(ad)
+        if rp in seen:
+            continue
+        seen.add(rp)
+        out.append(ad)
+    return out
 
 
 def _count_passes(passes_dir: str) -> int:
@@ -281,24 +364,115 @@ def delete_site(cfg: dict, site_id: str) -> dict:
     return {"ok": True, "deleted": sid}
 
 
-def _resolve_ziq_path(ziq_input: str, ziq_dirs) -> str:
-    ziq_input = (ziq_input or "").strip()
-    if not ziq_input:
+def _resolve_recording_path(rec_input: str, rec_dirs) -> str:
+    rec_input = (rec_input or "").strip()
+    if not rec_input:
         raise ValueError("Missing ziq_file.")
-    if not ziq_input.lower().endswith(".ziq"):
-        raise ValueError("Only .ziq files are allowed.")
+    if not rec_input.lower().endswith(RECORDING_EXTS):
+        raise ValueError("Only .ziq and .wav recording files are allowed.")
 
-    allowed_roots = [os.path.realpath(d) for d in ziq_dirs]
-    candidates = [ziq_input] if os.path.isabs(ziq_input) else [os.path.join(d, ziq_input) for d in ziq_dirs]
+    allowed_roots = [os.path.realpath(d) for d in rec_dirs]
+    candidates = [rec_input] if os.path.isabs(rec_input) else [os.path.join(d, rec_input) for d in rec_dirs]
 
     for cand in candidates:
         real_cand = os.path.realpath(cand)
         if any(os.path.commonpath([real_cand, root]) == root for root in allowed_roots):
             if os.path.isfile(real_cand):
                 return real_cand
-            raise ValueError(f"File not found: {ziq_input}")
+            raise ValueError(f"File not found: {rec_input}")
 
-    raise ValueError("ziq_file must be located inside a configured .ziq directory.")
+    raise ValueError("Recording file must be located inside a configured recording directory.")
+
+
+_resolve_ziq_path = _resolve_recording_path
+
+
+def update_site_config(cfg: dict, site_id: str, body: dict) -> dict:
+    """Persist per-site antenna profile and default AGL height into site_3d.json."""
+    _sid, site_json, _pdir, _prot = resolve_site_paths(cfg, site_id)
+    if not os.path.isfile(site_json):
+        raise FileNotFoundError(f"Site file not found: {site_json}")
+
+    with open(site_json, encoding="utf-8") as f:
+        data = json.load(f)
+    meta = data.setdefault("site", {})
+
+    if "antenna" in body:
+        ant = body["antenna"]
+        if not isinstance(ant, dict):
+            raise ValueError("antenna must be an object.")
+        ant_type = str(ant.get("antennaType") or "turnstile").strip()
+        if ant_type not in VALID_ANTENNA_TYPES:
+            raise ValueError(f"Unsupported antennaType: {ant_type}")
+        height_ft = max(1.0, min(150.0, float(ant.get("heightFt", meta.get("default_ant_agl_ft", 10.0)))))
+        reflector = "quarter_wave" if ant.get("reflector") == "quarter_wave" else "none"
+        ground_type = str(ant.get("groundType") or "average_soil").strip()
+        if ground_type == "winter_soil":
+            ground_type = "average_soil"
+        if ground_type not in VALID_GROUND_TYPES:
+            raise ValueError(f"Unsupported groundType: {ground_type}")
+        phase_deg = max(-180.0, min(180.0, float(ant.get("phaseDeg", 90.0))))
+        amp_balance = max(0.0, min(1.0, float(ant.get("ampBalance", 1.0))))
+        az_rot_deg = float(ant.get("azRotDeg", 0.0)) % 360.0
+
+        meta["antenna"] = {
+            "antennaType": ant_type,
+            "heightFt": round(height_ft, 2),
+            "reflector": reflector,
+            "groundType": ground_type,
+            "phaseDeg": round(phase_deg, 1),
+            "ampBalance": round(amp_balance, 3),
+            "azRotDeg": round(az_rot_deg, 1),
+        }
+        meta["default_ant_agl_ft"] = round(height_ft, 2)
+    elif "default_ant_agl_ft" in body:
+        meta["default_ant_agl_ft"] = round(max(1.0, min(150.0, float(body["default_ant_agl_ft"]))), 2)
+
+    with open(site_json, "w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+    return {"ok": True, "site": meta}
+
+
+def export_site_horizon(cfg: dict, site_id: str, fmt: str = "csv", layer: str = "all"):
+    """Export 360° horizon obstruction mask as CSV or Gpredict/SatDump az el txt."""
+    sid, site_json, _pdir, _prot = resolve_site_paths(cfg, site_id)
+    data = _load_site_json(site_json)
+    meta = data.get("site") or {}
+    hz = data.get("horizon") or {}
+
+    az_list = hz.get("az_deg") or list(range(360))
+    bldg_el = hz.get("bldg_el") or [0.0] * len(az_list)
+    bldg_f1 = hz.get("bldg_f1") or [0.0] * len(az_list)
+    all_el = hz.get("all_el") or [0.0] * len(az_list)
+    all_f1 = hz.get("all_f1") or [0.0] * len(az_list)
+
+    fmt_clean = (fmt or "csv").strip().lower()
+    layer_clean = "bldg" if (layer or "all").strip().lower() == "bldg" else "all"
+
+    if fmt_clean == "mask":
+        vals = bldg_el if layer_clean == "bldg" else all_el
+        lines = [
+            f"# Horizon mask exported by SatPass RF Lab",
+            f"# Site: {meta.get('name', sid)} ({meta.get('lat', 0.0)}, {meta.get('lon', 0.0)})",
+            f"# Layer: {'buildings_only' if layer_clean == 'bldg' else 'buildings_and_trees'}",
+            f"# Format: az_deg el_deg",
+        ]
+        for i in range(min(360, len(az_list))):
+            lines.append(f"{int(round(float(az_list[i])))} {float(vals[i]):.1f}")
+        content = "\n".join(lines) + "\n"
+        return "text/plain; charset=utf-8", content.encode("utf-8"), f"{sid}_horizon_mask.txt"
+
+    if fmt_clean != "csv":
+        raise ValueError(f"Unsupported export format: {fmt_clean!r} (expected 'csv' or 'mask').")
+
+    lines = ["az_deg,bldg_el_deg,bldg_f1_deg,all_el_deg,all_f1_deg"]
+    for i in range(min(360, len(az_list))):
+        lines.append(
+            f"{int(round(float(az_list[i])))},{float(bldg_el[i]):.2f},{float(bldg_f1[i]):.2f},"
+            f"{float(all_el[i]):.2f},{float(all_f1[i]):.2f}"
+        )
+    content = "\n".join(lines) + "\n"
+    return "text/csv; charset=utf-8", content.encode("utf-8"), f"{sid}_horizon.csv"
 
 
 def _load_site_json(site_json: str) -> dict:
@@ -317,12 +491,9 @@ def sanitize_pass_id(pid: str) -> str:
 
 
 def parse_filename_utc(filename: str) -> datetime.datetime:
-    """Parse SatDump-style YYYY-MM-DD_HH-MM-SS timestamp from filename (UTC)."""
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})", os.path.basename(filename))
-    if not m:
-        raise ValueError(f"Could not parse UTC timestamp YYYY-MM-DD_HH-MM-SS from filename: {filename}")
-    y, mo, d, h, mi, s = [int(x) for x in m.groups()]
-    return datetime.datetime(y, mo, d, h, mi, s, tzinfo=datetime.timezone.utc)
+    """Parse UTC recording timestamp from SatDump, SDR++, SDR#, or GQRX filenames."""
+    import analyze_pass as atp
+    return atp.parse_filename_utc(filename)
 
 
 def build_waterfall_b64(freqs, psds, n_est, n_bins=96, f_min_hz=-120000.0, f_max_hz=120000.0, db_min=-4.0, db_max=22.0):
@@ -375,6 +546,8 @@ def pass_summary(p: dict) -> dict:
         "utc_start": p.get("utc_start", ""),
         "utc_end": p.get("utc_end", ""),
         "duration_s": p.get("duration_s", 0),
+        "mode": p.get("mode", "meteor_lrpt"),
+        "doppler_locked": p.get("doppler_locked", True),
         "doppler_rms_hz": p.get("doppler_rms_hz"),
         "lo_offset_hz": p.get("lo_offset_hz"),
         "max_el_deg": p.get("max_el_deg"),
@@ -529,7 +702,7 @@ def predict_upcoming_passes(req: dict, site_json: str = None) -> dict:
 
 
 def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = None, ziq_dirs=None) -> dict:
-    """Analyze a .ziq recording with a user-supplied TLE and save passes/<id>.json."""
+    """Analyze a .ziq or .wav IQ recording with a user-supplied TLE and save passes/<id>.json."""
     import numpy as np
     import analyze_pass as atp
 
@@ -537,7 +710,11 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
     active_passes_dir = passes_dir or PASSES_DIR
     active_ziq_dirs = ziq_dirs or [ROOT_DIR]
 
-    ziq_path = _resolve_ziq_path(req.get("ziq_file") or "", active_ziq_dirs)
+    ziq_path = _resolve_recording_path(req.get("ziq_file") or "", active_ziq_dirs)
+
+    mode = (req.get("mode") or "meteor_lrpt").strip().lower()
+    if mode not in VALID_SIGNAL_MODES:
+        raise ValueError(f"Unsupported signal mode: {mode!r} (expected meteor_lrpt, noaa_apt, or generic_nb).")
 
     sat_name, l1, l2 = parse_tle_block(req.get("tle") or "")
     freq_mhz = float(req.get("freq_mhz") or 137.9)
@@ -545,6 +722,7 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
     label = (req.get("label") or "").strip()
     tag = (req.get("tag") or "Test").strip()[:32]
     notes = (req.get("notes") or "").strip()[:500]
+    start_utc_raw = (req.get("start_utc") or "").strip()
 
     site_data = _load_site_json(active_site_json)
     site = site_data["site"]
@@ -553,7 +731,18 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
     ant_lon = float(site["lon"])
     ant_alt_km = (float(site["z_ground_ft"]) + float(site["default_ant_agl_ft"])) / 3.280839895013123 / 1000.0
 
-    nominal_ts = parse_filename_utc(ziq_path)
+    if start_utc_raw:
+        try:
+            nominal_ts = datetime.datetime.fromisoformat(start_utc_raw.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"Invalid start_utc timestamp '{start_utc_raw}'. Use ISO-8601 like 2026-12-21T01:40:22Z.") from exc
+        if nominal_ts.tzinfo is None:
+            nominal_ts = nominal_ts.replace(tzinfo=datetime.timezone.utc)
+        else:
+            nominal_ts = nominal_ts.astimezone(datetime.timezone.utc)
+    else:
+        nominal_ts = atp.parse_filename_utc(ziq_path)
+
     sat = atp.SGP4NearEarth(**atp.parse_tle(l1, l2))
 
     with ANALYZE_LOCK:
@@ -566,10 +755,8 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
             atp.OBS_LON_DEG = ant_lon
             atp.OBS_ALT_KM = ant_alt_km
 
-            _hdr, dur_s, freqs, psds, _clips, carrier_records = atp.scan_ziq(ziq_path)
-            if len(carrier_records) < 5:
-                raise ValueError("Insufficient carrier detections in recording to lock Doppler.")
-            fit = atp.fit_doppler_time_offset(sat, carrier_records)
+            hdr, dur_s, freqs, psds, _clips, carrier_records = atp.scan_iq_recording(ziq_path, mode=mode)
+            fit = atp.fit_doppler_time_offset(sat, carrier_records, mode=mode, allow_fallback=True)
         finally:
             atp.NOMINAL_FILE_TS_UTC, atp.CENTER_FREQ_HZ = old_ts, old_freq
             atp.OBS_LAT_DEG, atp.OBS_LON_DEG, atp.OBS_ALT_KM = old_lat, old_lon, old_alt
@@ -589,20 +776,13 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
     r_tca = float(rng[tca_idx])
     fspl = 20.0 * np.log10(rng / r_tca)
 
-    noise_m = ((freqs >= -320000.0) & (freqs <= -230000.0)) | ((freqs >= 200000.0) & (freqs <= 320000.0))
-    n_est = np.median(psds[:, noise_m], axis=1)
-    noise_db = 10.0 * np.log10(n_est)
-    s_only = np.zeros(n_sec)
     dop_shifted = dop + fit["df_osc_hz"]
-    for i in range(n_sec):
-        fc = dop_shifted[i]
-        sig_m = (np.abs(freqs - fc) <= 30000.0) & (np.abs(freqs) >= 1500.0)
-        s_only[i] = max(float(np.mean(psds[i, sig_m])) - float(n_est[i]), 1e-3)
-    snr_db = 10.0 * np.log10(s_only / n_est)
+    n_est, noise_db, snr_db = atp.compute_pass_snr(freqs, psds, dop_shifted, mode=mode)
     rel_gain = snr_db + fspl
     peak_idx = int(np.argmax(snr_db))
 
-    waterfall = build_waterfall_b64(freqs, psds, n_est)
+    wf_half = min(120000.0, 0.48 * float(hdr["sample_rate"]))
+    waterfall = build_waterfall_b64(freqs, psds, n_est, f_min_hz=-wf_half, f_max_hz=wf_half)
 
     az_idx = np.floor(az).astype(int) % 360
     os.makedirs(active_passes_dir, exist_ok=True)
@@ -619,6 +799,8 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
     if not label:
         label = f"{sat_name} · {t_start.strftime('%b %d %H:%M')} UTC (Max {float(np.max(el)):.0f}°)"
 
+    doppler_locked = bool(fit.get("doppler_locked", True))
+    rms_val = fit.get("rms_hz")
     payload = {
         "id": pass_id,
         "label": label,
@@ -626,13 +808,15 @@ def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = Non
         "ziq_file": os.path.basename(ziq_path),
         "tag": tag,
         "notes": notes,
+        "mode": mode,
+        "doppler_locked": doppler_locked,
         "tle_line1": l1,
         "tle_line2": l2,
         "freq_hz": float(freq_hz),
         "utc_start": utcs_dt[0].isoformat(),
         "utc_end": utcs_dt[-1].isoformat(),
         "duration_s": int(n_sec),
-        "doppler_rms_hz": round(float(fit["rms_hz"]), 2),
+        "doppler_rms_hz": None if rms_val is None else round(float(rms_val), 2),
         "lo_offset_hz": round(float(fit["df_osc_hz"]), 1),
         "max_el_deg": round(float(np.max(el)), 1),
         "peak_snr_db": round(float(snr_db[peak_idx]), 2),
@@ -703,6 +887,17 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_bytes(self, raw: bytes, content_type: str, filename: str = None, status: int = 200):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        if filename:
+            safe_name = os.path.basename(filename).replace('"', "")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _send_file(self, path, content_type="application/json; charset=utf-8"):
         if not os.path.isfile(path):
             self._send_json({"error": "Not found"}, status=404)
@@ -760,24 +955,53 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                 return self._send_json({"error": str(exc)}, status=400)
             return self._send_file(os.path.join(pdir, f"{pid}.json"))
 
-        if path == "/api/ziq_files":
+        if path == "/api/settings":
+            return self._send_json({
+                "ok": True,
+                "recording_dirs": load_settings(cfg)["recording_dirs"],
+                "default_dirs": list(cfg.get("ziq_dirs") or [ROOT_DIR]),
+            })
+
+        if path == "/api/site/horizon":
+            fmt = (qs.get("format") or ["csv"])[0]
+            layer = (qs.get("layer") or ["all"])[0]
+            try:
+                ctype, raw, fname = export_site_horizon(cfg, req_site, fmt=fmt, layer=layer)
+            except FileNotFoundError as exc:
+                return self._send_json({"error": str(exc)}, status=404)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, status=400)
+            return self._send_bytes(raw, ctype, filename=fname)
+
+        if path in ("/api/ziq_files", "/api/recordings"):
             seen = set()
             files = []
-            for d in cfg["ziq_dirs"]:
+            for d in _effective_recording_dirs(cfg):
                 if not os.path.isdir(d):
                     continue
+                folder = os.path.basename(d) or d
                 for fn in sorted(os.listdir(d)):
-                    if fn.lower().endswith(".ziq"):
+                    low = fn.lower()
+                    if low.endswith(RECORDING_EXTS):
                         fp = os.path.join(d, fn)
+                        if not os.path.isfile(fp):
+                            continue
                         rp = os.path.realpath(fp)
                         if rp in seen:
                             continue
                         seen.add(rp)
+                        ext = os.path.splitext(fn)[1].lower().lstrip(".")
                         files.append({
                             "name": fn,
+                            "path": rp,
+                            "folder": folder,
+                            "ext": ext,
                             "size_mb": round(os.path.getsize(fp) / (1024 * 1024), 1),
                         })
-            return self._send_json({"files": files})
+            return self._send_json({
+                "files": files,
+                "recording_dirs": load_settings(cfg)["recording_dirs"],
+            })
 
         if path == "/api/tle":
             sat_key = (qs.get("sat") or ["METEOR-M2-3"])[0]
@@ -802,7 +1026,7 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                         body,
                         site_json=sjson,
                         passes_dir=pdir,
-                        ziq_dirs=cfg["ziq_dirs"],
+                        ziq_dirs=_effective_recording_dirs(cfg),
                     ),
                     status=200,
                 )
@@ -817,6 +1041,21 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
         req_site = (qs.get("site") or [None])[0]
+        if parsed.path == "/api/settings":
+            try:
+                body = self._read_json_body()
+                saved = save_settings(self.cfg, body)
+                return self._send_json({"ok": True, **saved})
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, status=400)
+        if parsed.path == "/api/site":
+            try:
+                body = self._read_json_body()
+                return self._send_json(update_site_config(self.cfg, req_site, body))
+            except FileNotFoundError as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, status=404)
+            except Exception as exc:
+                return self._send_json({"ok": False, "error": str(exc)}, status=400)
         if not parsed.path.startswith("/api/pass/"):
             return self._send_json({"error": "Not found"}, status=404)
         pid = urllib.parse.unquote(parsed.path[len("/api/pass/"):])

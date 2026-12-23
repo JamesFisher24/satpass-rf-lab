@@ -2,10 +2,13 @@ import datetime
 import io
 import json
 import os
+import struct
 import sys
 import tempfile
 import types
 import unittest
+
+import numpy as np
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
@@ -56,6 +59,63 @@ def invoke_handler(studio_cfg: dict, method: str, path: str, body: dict = None):
     return status_code, resp_body
 
 
+def invoke_handler_full(studio_cfg: dict, method: str, path: str, body: dict = None):
+    payload = b""
+    headers = [f"{method} {path} HTTP/1.1", "Host: 127.0.0.1"]
+    if body is not None:
+        payload = json.dumps(body).encode("utf-8")
+        headers.append("Content-Type: application/json")
+        headers.append(f"Content-Length: {len(payload)}")
+    raw_req = ("\r\n".join(headers) + "\r\n\r\n").encode("utf-8") + payload
+
+    sock = _DummySocket(raw_req)
+    server = types.SimpleNamespace(studio_cfg=studio_cfg)
+
+    class _QuietHandler(ts.StudioHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+    _QuietHandler(sock, ("127.0.0.1", 0), server)
+    raw_resp = sock._wfile.getvalue()
+    head, _, resp_body = raw_resp.partition(b"\r\n\r\n")
+    head_lines = head.decode("latin-1").split("\r\n")
+    status_code = int(head_lines[0].split(" ", 2)[1])
+    resp_headers = {}
+    for ln in head_lines[1:]:
+        if ":" in ln:
+            k, v = ln.split(":", 1)
+            resp_headers[k.strip().lower()] = v.strip()
+    return status_code, resp_headers, resp_body
+
+
+def _write_wav_iq_int16(path: str, sr: int, iq_int16: np.ndarray):
+    data = np.asarray(iq_int16, dtype="<i2").tobytes()
+    with open(path, "wb") as f:
+        f.write(b"RIFF")
+        f.write(struct.pack("<I", 36 + len(data)))
+        f.write(b"WAVE")
+        f.write(b"fmt ")
+        f.write(struct.pack("<IHHIIHH", 16, 1, 2, sr, sr * 4, 4, 16))
+        f.write(b"data")
+        f.write(struct.pack("<I", len(data)))
+        f.write(data)
+
+
+def _write_ziq_int16(path: str, sr: int, iq_int16: np.ndarray, comp: int = 0):
+    raw = np.asarray(iq_int16, dtype="<i2").tobytes()
+    with open(path, "wb") as f:
+        f.write(b"ZIQ_")
+        f.write(bytes([comp, 16]))
+        f.write(sr.to_bytes(8, "little"))
+        f.write((0).to_bytes(8, "little"))
+        if comp == 1:
+            import zstandard as zstd
+            cctx = zstd.ZstdCompressor(level=1)
+            f.write(cctx.compress(raw))
+        else:
+            f.write(raw)
+
+
 class TestOrbitalAndHelpers(unittest.TestCase):
     def test_parse_tle_and_sgp4_propagation(self):
         tle = atp.parse_tle(atp.TLE_LINE1, atp.TLE_LINE2)
@@ -81,6 +141,44 @@ class TestOrbitalAndHelpers(unittest.TestCase):
         self.assertEqual(name, "METEOR M2-3")
         self.assertTrue(l1.startswith("1 "))
         self.assertTrue(l2.startswith("2 "))
+
+    def test_parse_filename_utc_multiformat(self):
+        expected = datetime.datetime(2026, 12, 21, 1, 40, 22, tzinfo=datetime.timezone.utc)
+        cases = [
+            "2026-12-21_01-40-22_1024000SPS_137900000Hz.ziq",
+            "baseband_137900000Hz_01-40-22_21-12-2026.wav",
+            "SDRSharp_20261221_014022Z_137900000Hz_IQ.wav",
+            "gqrx_20261221_014022_137900000_250000_fc.wav",
+        ]
+        for fname in cases:
+            self.assertEqual(atp.parse_filename_utc(fname), expected, f"failed for {fname}")
+        with self.assertRaises(ValueError):
+            atp.parse_filename_utc("no_timestamp_here.wav")
+
+    def test_ziq_int16_uncompressed_and_zstd_generic_mode(self):
+        sr = 64000
+        dur_s = 5
+        rng = np.random.default_rng(42)
+        samples = rng.integers(-500, 500, size=sr * dur_s * 2, dtype=np.int16)
+        tle = atp.parse_tle(*ts.parse_tle_block(ts.FALLBACK_M23_TLE)[1:])
+        sat = atp.SGP4NearEarth(**tle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for comp in (0, 1):
+                path = os.path.join(tmp, f"2026-12-21_01-40-22_raw_c{comp}.ziq")
+                _write_ziq_int16(path, sr, samples, comp=comp)
+                hdr, got_dur, freqs, psds, clips, carriers = atp.scan_iq_recording(path, mode="generic_nb")
+                self.assertEqual(hdr["bits"], 16)
+                self.assertEqual(hdr["comp"], comp)
+                self.assertAlmostEqual(got_dur, float(dur_s), places=3)
+                self.assertEqual(psds.shape[0], dur_s)
+                self.assertEqual(len(clips), dur_s)
+                self.assertEqual(carriers, [])
+                fit = atp.fit_doppler_time_offset(sat, carriers, mode="generic_nb", allow_fallback=True)
+                self.assertFalse(fit["doppler_locked"])
+                self.assertIsNone(fit["rms_hz"])
+                self.assertEqual(fit["dt_off_s"], 0.0)
+                self.assertEqual(len(freqs), psds.shape[1])
 
     def test_flat_site_builder(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,12 +258,17 @@ class TestOrbitalAndHelpers(unittest.TestCase):
 
 class TestStudioServerAPI(unittest.TestCase):
     def setUp(self):
+        self._tmp_settings_dir = tempfile.TemporaryDirectory()
         self.cfg = {
             "sites_dir": os.path.join(ROOT_DIR, "sites"),
             "default_site_id": "demo_suburban",
             "ziq_dirs": [ROOT_DIR],
+            "settings_json": os.path.join(self._tmp_settings_dir.name, "studio_settings.json"),
             "extra_sites": {},
         }
+
+    def tearDown(self):
+        self._tmp_settings_dir.cleanup()
 
     def test_static_pages_and_lab_removed(self):
         st, body = invoke_handler(self.cfg, "GET", "/")
@@ -293,7 +396,216 @@ class TestStudioServerAPI(unittest.TestCase):
             {"ziq_file": "/tmp/not_allowed.ziq", "tle": ts.FALLBACK_M23_TLE},
         )
         self.assertEqual(st, 400)
-        self.assertIn("configured .ziq directory", json.loads(raw)["error"])
+        self.assertIn("configured recording directory", json.loads(raw)["error"])
+
+    def test_site_antenna_profile_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_cfg = {
+                "sites_dir": tmp,
+                "default_site_id": "demo_suburban",
+                "ziq_dirs": [ROOT_DIR],
+                "settings_json": os.path.join(tmp, "studio_settings.json"),
+                "extra_sites": {},
+            }
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "POST",
+                "/api/sites",
+                {
+                    "name": "Antenna Save Test",
+                    "lat": 40.0,
+                    "lon": -83.0,
+                    "ant_agl_ft": 10,
+                    "source": "flat",
+                },
+            )
+            self.assertEqual(st, 201)
+            sid = json.loads(raw)["site"]["id"]
+
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "PATCH",
+                f"/api/site?site={sid}",
+                {
+                    "antenna": {
+                        "antennaType": "qfh",
+                        "heightFt": 18.5,
+                        "groundType": "wet_soil",
+                        "azRotDeg": 45,
+                        "phaseDeg": 90,
+                        "ampBalance": 1.0,
+                        "reflector": "none",
+                    }
+                },
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+
+            st, raw = invoke_handler(tmp_cfg, "GET", f"/api/site?site={sid}")
+            self.assertEqual(st, 200)
+            site_meta = json.loads(raw)["site"]
+            self.assertEqual(site_meta["antenna"]["antennaType"], "qfh")
+            self.assertEqual(site_meta["antenna"]["groundType"], "wet_soil")
+            self.assertEqual(site_meta["antenna"]["azRotDeg"], 45.0)
+            self.assertEqual(site_meta["default_ant_agl_ft"], 18.5)
+
+    def test_settings_recording_dirs_and_horizon_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = os.path.join(tmp, "recs")
+            os.makedirs(rec_dir)
+            wav_path = os.path.join(rec_dir, "SDRSharp_20261221_014022Z_137900000Hz_IQ.wav")
+            _write_wav_iq_int16(wav_path, 64000, np.zeros(64000 * 2, dtype=np.int16))
+
+            tmp_cfg = {
+                "sites_dir": os.path.join(ROOT_DIR, "sites"),
+                "default_site_id": "demo_suburban",
+                "ziq_dirs": [ROOT_DIR],
+                "settings_json": os.path.join(tmp, "studio_settings.json"),
+                "extra_sites": {},
+            }
+
+            st, _ = invoke_handler(
+                tmp_cfg,
+                "PATCH",
+                "/api/settings",
+                {"recording_dirs": [os.path.join(tmp, "does_not_exist")]},
+            )
+            self.assertEqual(st, 400)
+
+            st, raw = invoke_handler(tmp_cfg, "PATCH", "/api/settings", {"recording_dirs": [rec_dir]})
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+
+            for endpoint in ("/api/ziq_files", "/api/recordings"):
+                st, raw = invoke_handler(tmp_cfg, "GET", endpoint)
+                self.assertEqual(st, 200)
+                data = json.loads(raw)
+                names = [f["name"] for f in data["files"]]
+                self.assertIn(os.path.basename(wav_path), names)
+                self.assertEqual(data["recording_dirs"], [os.path.abspath(rec_dir)])
+
+            st, hdrs, raw = invoke_handler_full(tmp_cfg, "GET", "/api/site/horizon?site=demo_suburban&format=csv")
+            self.assertEqual(st, 200)
+            self.assertIn("text/csv", hdrs.get("content-type", ""))
+            lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 361)
+            self.assertTrue(lines[0].startswith("az_deg,bldg_el_deg,"))
+
+            st, hdrs, raw = invoke_handler_full(tmp_cfg, "GET", "/api/site/horizon?site=demo_suburban&format=mask")
+            self.assertEqual(st, 200)
+            self.assertIn("text/plain", hdrs.get("content-type", ""))
+            data_lines = [ln for ln in raw.decode("utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+            self.assertEqual(len(data_lines), 360)
+            az0, el0 = data_lines[0].split()
+            az359, el359 = data_lines[359].split()
+            self.assertEqual(int(az0), 0)
+            self.assertEqual(int(az359), 359)
+            float(el0)
+            float(el359)
+
+    def test_wav_noaa_apt_end_to_end_analyze(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = os.path.join(tmp, "recs")
+            os.makedirs(rec_dir)
+            tmp_cfg = {
+                "sites_dir": tmp,
+                "default_site_id": "demo_suburban",
+                "ziq_dirs": [],
+                "settings_json": os.path.join(tmp, "studio_settings.json"),
+                "extra_sites": {},
+            }
+
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "POST",
+                "/api/sites",
+                {
+                    "name": "APT Test Station",
+                    "lat": 40.08,
+                    "lon": -82.94,
+                    "ant_agl_ft": 10,
+                    "ground_elev_ft": 800,
+                    "source": "flat",
+                },
+            )
+            self.assertEqual(st, 201)
+            sid = json.loads(raw)["site"]["id"]
+
+            # Find a real high-elevation pass near TCA using deterministic start time
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "POST",
+                "/api/predict",
+                {
+                    "site_id": sid,
+                    "tle": ts.FALLBACK_M23_TLE,
+                    "start_utc": "2026-12-21T00:00:00Z",
+                    "hours": 48,
+                    "min_el": 25,
+                    "freq_mhz": 137.9,
+                },
+            )
+            self.assertEqual(st, 200)
+            pred_pass = json.loads(raw)["passes"][0]
+            tca_utc = datetime.datetime.fromisoformat(pred_pass["utc"][pred_pass["tca_idx"]])
+            t_start = (tca_utc - datetime.timedelta(seconds=20)).replace(microsecond=0)
+
+            # Synthesize a 40s 64 kSPS int16 I/Q WAV with FM carrier following exact Doppler + 350 Hz LO offset
+            sr = 64000
+            dur_s = 40
+            lo_offset_hz = 350.0
+            _, l1, l2 = ts.parse_tle_block(ts.FALLBACK_M23_TLE)
+            sat = atp.SGP4NearEarth(**atp.parse_tle(l1, l2))
+            alt_km = 810.0 / 3.280839895013123 / 1000.0
+            sec_dops = np.array([
+                sat.az_el_range_doppler(t_start + datetime.timedelta(seconds=s), 40.08, -82.94, alt_km, 137.9e6)[3]
+                for s in range(dur_s + 1)
+            ], dtype=np.float64)
+            t_samples = np.arange(sr * dur_s, dtype=np.float64) / float(sr)
+            f_inst = np.interp(t_samples, np.arange(dur_s + 1, dtype=np.float64), sec_dops) + lo_offset_hz
+            phase = np.cumsum(2.0 * np.pi * f_inst / float(sr))
+            rng = np.random.default_rng(7)
+            iq = 8000.0 * np.exp(1j * phase) + 120.0 * (rng.standard_normal(len(phase)) + 1j * rng.standard_normal(len(phase)))
+            interleaved = np.empty(len(phase) * 2, dtype=np.int16)
+            interleaved[0::2] = np.clip(np.round(iq.real), -32767, 32767).astype(np.int16)
+            interleaved[1::2] = np.clip(np.round(iq.imag), -32767, 32767).astype(np.int16)
+
+            fname = f"SDRSharp_{t_start.strftime('%Y%m%d_%H%M%S')}Z_137900000Hz_IQ.wav"
+            wav_path = os.path.join(rec_dir, fname)
+            _write_wav_iq_int16(wav_path, sr, interleaved)
+
+            st, _ = invoke_handler(tmp_cfg, "PATCH", "/api/settings", {"recording_dirs": [rec_dir]})
+            self.assertEqual(st, 200)
+
+            st, raw = invoke_handler(
+                tmp_cfg,
+                "POST",
+                "/api/analyze",
+                {
+                    "site_id": sid,
+                    "ziq_file": wav_path,
+                    "mode": "noaa_apt",
+                    "freq_mhz": 137.9,
+                    "tle": ts.FALLBACK_M23_TLE,
+                    "label": "Synthetic APT Carrier",
+                },
+            )
+            self.assertEqual(st, 200, raw.decode("utf-8", errors="replace"))
+            res = json.loads(raw)
+            self.assertTrue(res["ok"])
+            summary = res["summary"]
+            self.assertEqual(summary["mode"], "noaa_apt")
+            self.assertTrue(summary["doppler_locked"])
+            self.assertIsNotNone(summary["doppler_rms_hz"])
+            self.assertLess(summary["doppler_rms_hz"], 150.0)
+            self.assertLess(abs(summary["lo_offset_hz"] - lo_offset_hz), 150.0)
+
+            st, raw = invoke_handler(tmp_cfg, "GET", f"/api/pass/{res['pass_id']}?site={sid}")
+            self.assertEqual(st, 200)
+            pass_data = json.loads(raw)
+            self.assertEqual(pass_data["waterfall"]["n_bins"], 96)
+            self.assertEqual(pass_data["waterfall"]["n_sec"], dur_s)
+            self.assertTrue(pass_data["waterfall"]["data_b64"])
 
 
 if __name__ == "__main__":

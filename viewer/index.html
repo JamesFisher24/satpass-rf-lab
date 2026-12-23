@@ -46,6 +46,9 @@
             <label class="pop-item"><input type="checkbox" data-layer-chk="fresnel" checked /> 0.6× Fresnel Cone</label>
             <label class="pop-item"><input type="checkbox" data-layer-chk="hitMarker" checked /> Exact Hit Marker</label>
             <label class="pop-item"><input type="checkbox" data-layer-chk="passes" checked /> Pass Arcs</label>
+            <div class="pop-sep"></div>
+            <button type="button" class="pop-action" id="exportHorizonCsvBtn">⬇ Export Horizon CSV</button>
+            <button type="button" class="pop-action" id="exportHorizonMaskBtn">⬇ Export Horizon Mask (.txt)</button>
           </div>
         </div>
       </div>
@@ -180,6 +183,7 @@
               <button class="btn-mini" id="presetResetBtn">Reset</button>
               <button class="btn-mini" id="presetReflectorBtn">+ λ/4 Refl</button>
               <button class="btn-mini autofit" id="autoFitBtn">✨ Auto-Fit</button>
+              <button class="btn-mini accent" id="saveSiteAntBtn" title="Save current antenna settings as this site's default">💾 Save to Site</button>
             </div>
 
             <div class="fit-banner hidden" id="fitBanner"></div>
@@ -324,22 +328,43 @@
     </div>
   </div>
 
-  <!-- Analyze New .ziq Pass Modal -->
+  <!-- Analyze IQ Recording Modal -->
   <div class="modal-backdrop hidden" id="analyzeModal">
     <div class="modal">
       <div class="modal-head">
-        <h3>Analyze New .ziq Baseband Pass</h3>
+        <h3>Analyze IQ Recording (.ziq / .wav)</h3>
         <button class="btn-icon" id="closeAnalyzeBtn">✕</button>
       </div>
       <form id="analyzeForm" class="modal-body">
+        <div class="field">
+          <span>Recordings Folder (optional — scanned directly, no copy)</span>
+          <div class="field-row">
+            <input type="text" id="recordingDirInput" style="flex:1" placeholder="/path/to/SatDump/recordings or SDR++ folder" />
+            <button type="button" class="btn-mini accent" id="saveRecDirBtn">Save Folder</button>
+          </div>
+        </div>
         <div class="field-row">
           <label class="field" style="flex:1">
-            <span>.ziq File</span>
+            <span>IQ Recording (.ziq / .wav)</span>
             <select id="ziqSelect" required></select>
           </label>
           <label class="field" style="width:110px">
             <span>Freq (MHz)</span>
             <input type="number" id="freqInput" step="0.001" value="137.900" required />
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field" style="flex:1">
+            <span>Signal Mode</span>
+            <select id="passModeInput">
+              <option value="meteor_lrpt" selected>METEOR LRPT (72k QPSK)</option>
+              <option value="noaa_apt">NOAA APT (FM Carrier)</option>
+              <option value="generic_nb">Generic / Filename UTC (No Lock)</option>
+            </select>
+          </label>
+          <label class="field" style="flex:1">
+            <span>Start UTC Override (optional)</span>
+            <input type="text" id="passStartUtcInput" placeholder="Auto from filename (or YYYY-MM-DDTHH:MM:SSZ)" />
           </label>
         </div>
         <div class="field-row">

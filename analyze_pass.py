@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import struct
 
 import matplotlib
 matplotlib.use("Agg")
@@ -339,10 +340,48 @@ class SGP4NearEarth:
 
 
 # ---------------------------------------------------------------------------
-# ZIQ Reader & Signal Processing
+# IQ Recording Reader (ZIQ & WAV) & Signal Processing
 # ---------------------------------------------------------------------------
+def parse_filename_utc(filename: str) -> datetime.datetime:
+    """Parse UTC recording start timestamp from common SDR filename formats.
+
+    Supports:
+      - SatDump / ISO: YYYY-MM-DD_HH-MM-SS (or T/space and :/_/- separators)
+      - SDR++:         HH-MM-SS_DD-MM-YYYY
+      - SDR# / GQRX:   YYYYMMDD_HHMMSS[Z]
+    """
+    base = os.path.basename(filename)
+
+    # SatDump / ISO-like: YYYY-MM-DD_HH-MM-SS
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})[T_ ](\d{2})[:_-](\d{2})[:_-](\d{2})", base)
+    if m:
+        y, mo, d, h, mi, s = [int(x) for x in m.groups()]
+        return datetime.datetime(y, mo, d, h, mi, s, tzinfo=datetime.timezone.utc)
+
+    # SDR++: HH-MM-SS_DD-MM-YYYY
+    m = re.search(r"(\d{2})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{4})", base)
+    if m:
+        h, mi, s, d, mo, y = [int(x) for x in m.groups()]
+        return datetime.datetime(y, mo, d, h, mi, s, tzinfo=datetime.timezone.utc)
+
+    # SDR# / GQRX / Airspy: YYYYMMDD_HHMMSS[Z]
+    m = re.search(r"(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})Z?(?!\d)", base)
+    if m:
+        y, mo, d, h, mi, s = [int(x) for x in m.groups()]
+        return datetime.datetime(y, mo, d, h, mi, s, tzinfo=datetime.timezone.utc)
+
+    raise ValueError(
+        f"Could not parse UTC timestamp from filename '{base}'. "
+        "Supported formats: YYYY-MM-DD_HH-MM-SS (SatDump), "
+        "HH-MM-SS_DD-MM-YYYY (SDR++), or YYYYMMDD_HHMMSS[Z] (SDR#/GQRX). "
+        "You can also enter a Start UTC override."
+    )
+
+
 def read_ziq_header(f):
     hdr = f.read(22)
+    if len(hdr) < 22:
+        raise ValueError("Truncated ZIQ header.")
     magic = hdr[:4]
     if magic != b"ZIQ_":
         raise ValueError(f"Unexpected ZIQ magic: {magic!r}")
@@ -350,111 +389,343 @@ def read_ziq_header(f):
     bits = hdr[5]
     sr = int.from_bytes(hdr[6:14], "little")
     ann = int.from_bytes(hdr[14:22], "little")
-    return {"magic": magic, "comp": comp, "bits": bits, "sample_rate": sr, "annotation_len": ann}
+    return {"format": "ziq", "magic": magic, "comp": comp, "bits": bits, "sample_rate": sr, "annotation_len": ann}
 
 
-def scan_ziq(path: str):
-    """Stream-decompress ZIQ file, compute 1s PSDs and 5s carrier frequency estimates."""
-    import zstandard as zstd
-    nfft = 4096
-    nblocks = 64
-    win = np.hanning(nfft).astype(np.float32)
+def read_wav_iq_header(f):
+    """Parse a 2-channel I/Q WAV header, including IEEE float32 (format 3)."""
+    riff = f.read(12)
+    if len(riff) < 12 or riff[:4] != b"RIFF" or riff[8:12] != b"WAVE":
+        raise ValueError("Not a valid RIFF/WAVE file.")
+
+    audio_format = None
+    channels = None
+    sr = None
+    bits = None
+    data_offset = None
+    data_size = None
+
+    while True:
+        ch = f.read(8)
+        if len(ch) < 8:
+            break
+        chunk_id, chunk_size = struct.unpack("<4sI", ch)
+        if chunk_id == b"fmt ":
+            fmt_bytes = f.read(chunk_size)
+            if len(fmt_bytes) < 16:
+                raise ValueError("Truncated WAV fmt chunk.")
+            audio_format, channels, sr, _byte_rate, _block_align, bits = struct.unpack("<HHIIHH", fmt_bytes[:16])
+            if chunk_size & 1:
+                f.seek(1, os.SEEK_CUR)
+        elif chunk_id == b"data":
+            data_offset = f.tell()
+            data_size = chunk_size
+            break
+        else:
+            f.seek(chunk_size + (chunk_size & 1), os.SEEK_CUR)
+
+    if audio_format is None or data_offset is None:
+        raise ValueError("WAV file is missing required 'fmt ' or 'data' chunk.")
+    if channels != 2:
+        raise ValueError(f"Expected 2-channel I/Q WAV file, got {channels} channel(s).")
+    if audio_format not in (1, 3):
+        raise ValueError(f"Unsupported WAV audio format {audio_format} (supported: PCM=1, IEEE float=3).")
+    if (audio_format == 1 and bits not in (8, 16, 32)) or (audio_format == 3 and bits != 32):
+        raise ValueError(f"Unsupported WAV sample format: format={audio_format}, bits={bits}.")
+
+    return {
+        "format": "wav",
+        "audio_format": audio_format,
+        "channels": channels,
+        "bits": bits,
+        "sample_rate": sr,
+        "data_offset": data_offset,
+        "data_size": data_size,
+    }
+
+
+def _decode_iq_bytes(raw: bytes, hdr: dict):
+    """Convert raw interleaved I/Q bytes to (complex64 iq, float clip_frac)."""
+    fmt = hdr.get("format", "ziq")
+    bits = hdr["bits"]
+    if fmt == "wav":
+        af = hdr["audio_format"]
+        if af == 1 and bits == 8:
+            arr = np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0
+            clip_frac = float(np.mean(np.abs(arr) >= 126.0))
+        elif af == 1 and bits == 16:
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+            clip_frac = float(np.mean(np.abs(arr) >= 32500.0))
+        elif af == 1 and bits == 32:
+            arr = np.frombuffer(raw, dtype="<i4").astype(np.float32)
+            clip_frac = float(np.mean(np.abs(arr) >= 2.1e9))
+        elif af == 3 and bits == 32:
+            arr = np.frombuffer(raw, dtype="<f4").astype(np.float32)
+            clip_frac = float(np.mean(np.abs(arr) >= 0.99))
+        else:
+            raise ValueError(f"Unsupported WAV format: {hdr}")
+    else:
+        if bits == 8:
+            arr = np.frombuffer(raw, dtype=np.int8).astype(np.float32)
+            clip_frac = float(np.mean(np.abs(arr) >= 126.0))
+        elif bits == 16:
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+            clip_frac = float(np.mean(np.abs(arr) >= 32500.0))
+        elif bits == 32:
+            arr = np.frombuffer(raw, dtype="<f4").astype(np.float32)
+            clip_frac = float(np.mean(np.abs(arr) >= 0.99))
+        else:
+            raise ValueError(f"Unsupported ZIQ bit depth: {bits}")
+    return (arr[0::2] + 1j * arr[1::2]).astype(np.complex64, copy=False), clip_frac
+
+
+def scan_iq_recording(path: str, mode: str = "meteor_lrpt"):
+    """Read a .ziq (raw/zstd int8/int16/float32) or 2-ch .wav IQ recording.
+
+    Computes 1s averaged PSDs, clipping fractions, and mode-specific 5s carrier
+    frequency estimates ('meteor_lrpt', 'noaa_apt', or 'generic_nb').
+    """
+    mode = (mode or "meteor_lrpt").strip().lower()
+    if mode not in ("meteor_lrpt", "noaa_apt", "generic_nb"):
+        raise ValueError(f"Unsupported signal mode: {mode!r}")
 
     psds = []
     clip_fracs = []
-    carrier_records = []  # (sec, f_iq2, f_iq4, snr_iq4, rsym)
+    carrier_records = []  # (sec, f_primary, f_aux, snr_metric, rsym)
     total_bytes = 0
 
     with open(path, "rb") as f:
-        hdr = read_ziq_header(f)
-        sr = hdr["sample_rate"]
-        if hdr["bits"] != 8 or hdr["comp"] != 1:
-            raise ValueError(f"Unsupported ZIQ format: {hdr}")
-        if hdr["annotation_len"] > 0:
-            f.read(hdr["annotation_len"])
+        magic = f.read(4)
+        f.seek(0)
+        if magic == b"ZIQ_":
+            hdr = read_ziq_header(f)
+            if hdr["comp"] not in (0, 1):
+                raise ValueError(f"Unsupported ZIQ compression mode: {hdr['comp']} (expected 0=raw or 1=zstd).")
+            if hdr["bits"] not in (8, 16, 32):
+                raise ValueError(f"Unsupported ZIQ bit depth: {hdr['bits']} (expected 8, 16, or 32).")
+            if hdr["annotation_len"] > 0:
+                f.read(hdr["annotation_len"])
+            bytes_per_sample = hdr["bits"] // 8
+            max_bytes = None
+            use_zstd = hdr["comp"] == 1
+        elif magic == b"RIFF":
+            hdr = read_wav_iq_header(f)
+            f.seek(hdr["data_offset"], os.SEEK_SET)
+            bytes_per_sample = hdr["bits"] // 8
+            max_bytes = hdr["data_size"]
+            use_zstd = False
+        else:
+            raise ValueError(f"Unrecognized IQ file format (magic={magic!r}). Expected .ziq (ZIQ_) or .wav (RIFF).")
 
-        bytes_per_sec = sr * 2
-        b_lp, a_lp = butter(5, 70000.0 / (sr / 2.0))
-        fs_dec = sr / 4.0
-        n_dec = 262144 // 4
-        fp_dec = np.fft.fftshift(np.fft.fftfreq(n_dec, d=1.0 / fs_dec))
-        m4 = np.abs(fp_dec) <= 40000.0
-        mp = (fp_dec >= 60000.0) & (fp_dec <= 84000.0)
-        mn = (fp_dec >= -84000.0) & (fp_dec <= -60000.0)
+        sr = int(hdr["sample_rate"])
+        if sr <= 0:
+            raise ValueError(f"Invalid sample rate: {sr}")
+        bytes_per_sec = sr * 2 * bytes_per_sample
 
-        dctx = zstd.ZstdDecompressor()
-        with dctx.stream_reader(f, read_size=1024 * 1024) as reader:
+        if sr >= 65536:
+            nfft = 4096
+        else:
+            nfft = max(256, 1 << int(math.floor(math.log2(max(256, sr // 8)))))
+        nfft = min(nfft, sr)
+        nblocks = max(1, min(64, sr // nfft))
+        win = np.hanning(nfft).astype(np.float32)
+
+        # Precompute mode-specific carrier estimator parameters
+        lrpt_enabled = mode == "meteor_lrpt" and sr >= 200000
+        if lrpt_enabled:
+            decim = 4 if sr >= 720000 else (2 if sr >= 360000 else 1)
+            blk_len = (min(sr, 262144) // decim) * decim
+            b_lp, a_lp = butter(5, min(70000.0, 0.42 * sr) / (sr / 2.0))
+            fs_dec = sr / float(decim)
+            n_dec = blk_len // decim
+            fp_dec = np.fft.fftshift(np.fft.fftfreq(n_dec, d=1.0 / fs_dec))
+            m4 = np.abs(fp_dec) <= 40000.0
+            mp = (fp_dec >= 60000.0) & (fp_dec <= 84000.0)
+            mn = (fp_dec >= -84000.0) & (fp_dec <= -60000.0)
+
+        apt_enabled = mode == "noaa_apt"
+        if apt_enabled:
+            apt_n = min(sr, 65536)
+            apt_win = np.hanning(apt_n).astype(np.float32)
+            fp_apt = np.fft.fftshift(np.fft.fftfreq(apt_n, d=1.0 / sr))
+            m_apt = (np.abs(fp_apt) >= 250.0) & (np.abs(fp_apt) <= min(10000.0, 0.42 * sr))
+
+        def _process_stream(reader, limit_bytes):
+            nonlocal total_bytes
             buf = bytearray()
             sec_idx = 0
+            remaining = limit_bytes
             while True:
-                chunk = reader.read(bytes_per_sec)
+                if remaining is not None:
+                    if remaining <= 0:
+                        break
+                    to_read = min(bytes_per_sec, remaining)
+                else:
+                    to_read = bytes_per_sec
+                chunk = reader.read(to_read)
                 if not chunk:
                     break
+                if remaining is not None:
+                    remaining -= len(chunk)
                 total_bytes += len(chunk)
                 buf.extend(chunk)
                 while len(buf) >= bytes_per_sec:
                     sec = bytes(buf[:bytes_per_sec])
                     del buf[:bytes_per_sec]
-                    arr = np.frombuffer(sec, dtype=np.int8).astype(np.float32)
-                    clip_fracs.append(float(np.mean(np.abs(arr) >= 126)))
-                    iq = arr[0::2] + 1j * arr[1::2]
+                    iq, clip_f = _decode_iq_bytes(sec, hdr)
+                    clip_fracs.append(clip_f)
 
-                    # 1s averaged Hann PSD (64 blocks x 4096 samples, DC-removed per block)
+                    # 1s averaged Hann PSD (DC-removed per block)
                     blocks = iq[: nblocks * nfft].reshape(nblocks, nfft)
                     blocks = blocks - np.mean(blocks, axis=1, keepdims=True)
                     spec = np.fft.fftshift(np.fft.fft(blocks * win, axis=1), axes=1)
                     psds.append(np.mean(np.abs(spec) ** 2, axis=0))
 
-                    # Carrier frequency recovery every 5 s across the recording
-                    if sec_idx >= 15 and sec_idx % 5 == 0:
-                        blk = iq[:262144] - np.mean(iq[:262144])
-                        iqf = filtfilt(b_lp, a_lp, blk)[::4]
+                    # Carrier frequency recovery every 5 s
+                    if lrpt_enabled and sec_idx >= 15 and sec_idx % 5 == 0:
+                        blk = iq[:blk_len] - np.mean(iq[:blk_len])
+                        iqf = filtfilt(b_lp, a_lp, blk)[::decim]
+                        std = float(np.std(iqf))
+                        if std > 0.0:
+                            iqf_n = iqf / std
+                        else:
+                            iqf_n = iqf
 
-                        sp4 = np.abs(np.fft.fftshift(np.fft.fft(iqf**4)))
+                        sp4 = np.abs(np.fft.fftshift(np.fft.fft(iqf_n**4)))
                         sp4_m = sp4[m4]
                         i4 = int(np.argmax(sp4_m))
                         f_iq4 = float(fp_dec[m4][i4] / 4.0)
-                        snr_iq4 = float(sp4_m[i4] / np.median(sp4_m))
+                        snr_iq4 = float(sp4_m[i4] / max(float(np.median(sp4_m)), 1e-12))
 
-                        sp2 = np.abs(np.fft.fftshift(np.fft.fft(iqf**2)))
+                        sp2 = np.abs(np.fft.fftshift(np.fft.fft(iqf_n**2)))
                         f2p = float(fp_dec[mp][int(np.argmax(sp2[mp]))])
                         f2n = float(fp_dec[mn][int(np.argmax(sp2[mn]))])
                         f_iq2 = 0.25 * (f2p + f2n)
                         rsym = 0.5 * (f2p - f2n)
                         carrier_records.append((sec_idx, f_iq2, f_iq4, snr_iq4, rsym))
+                    elif apt_enabled and sec_idx % 5 == 0 and np.any(m_apt):
+                        blk = iq[:apt_n] - np.mean(iq[:apt_n])
+                        sp = np.abs(np.fft.fftshift(np.fft.fft(blk * apt_win)))
+                        sp_m = sp[m_apt]
+                        idx = int(np.argmax(sp_m))
+                        f_peak = float(fp_apt[m_apt][idx])
+                        peak_snr = float(sp_m[idx] / max(float(np.median(sp_m)), 1e-12))
+                        carrier_records.append((sec_idx, f_peak, f_peak, peak_snr, 0.0))
 
                     sec_idx += 1
 
-    dur_s = total_bytes / (sr * 2.0)
+        if use_zstd:
+            import zstandard as zstd
+            dctx = zstd.ZstdDecompressor()
+            with dctx.stream_reader(f, read_size=1024 * 1024) as reader:
+                _process_stream(reader, max_bytes)
+        else:
+            _process_stream(f, max_bytes)
+
+    if not psds:
+        raise ValueError("Recording is shorter than 1 second.")
+
+    dur_s = total_bytes / float(sr * 2 * bytes_per_sample)
     freqs = np.fft.fftshift(np.fft.fftfreq(nfft, d=1.0 / sr))
     return hdr, dur_s, freqs, np.array(psds), np.array(clip_fracs), carrier_records
 
 
-def fit_doppler_time_offset(sat: SGP4NearEarth, carrier_records):
+def scan_ziq(path: str):
+    """Backwards-compatible wrapper for scanning a METEOR LRPT .ziq recording."""
+    return scan_iq_recording(path, mode="meteor_lrpt")
+
+
+def compute_pass_snr(freqs: np.ndarray, psds: np.ndarray, dop_shifted: np.ndarray, mode: str = "meteor_lrpt"):
+    """Adaptively pick out-of-band noise bins and compute per-second SNR (dB)."""
+    mode = (mode or "meteor_lrpt").strip().lower()
+    f_nyq = float(np.max(np.abs(freqs)))
+
+    if mode == "noaa_apt":
+        sig_bw = min(18000.0, 0.30 * f_nyq)
+        dc_notch = 400.0
+    elif mode == "generic_nb":
+        sig_bw = min(25000.0, 0.30 * f_nyq)
+        dc_notch = 1000.0
+    else:
+        sig_bw = min(30000.0, 0.30 * f_nyq)
+        dc_notch = 1500.0
+
+    if f_nyq >= 350000.0:
+        noise_m = ((freqs >= -320000.0) & (freqs <= -230000.0)) | ((freqs >= 200000.0) & (freqs <= 320000.0))
+    else:
+        noise_m = (np.abs(freqs) >= max(sig_bw + 6000.0, 0.55 * f_nyq)) & (np.abs(freqs) <= 0.92 * f_nyq)
+        if int(np.sum(noise_m)) < 4:
+            noise_m = np.abs(freqs) >= 0.70 * f_nyq
+
+    n_est = np.maximum(np.median(psds[:, noise_m], axis=1), 1e-12)
+    noise_db = 10.0 * np.log10(n_est)
+    n_sec = len(psds)
+    s_only = np.zeros(n_sec)
+    for i in range(n_sec):
+        fc = float(dop_shifted[i])
+        sig_m = (np.abs(freqs - fc) <= sig_bw) & (np.abs(freqs) >= dc_notch)
+        if not np.any(sig_m):
+            sig_m = np.abs(freqs - fc) <= sig_bw
+        if not np.any(sig_m):
+            sig_m = np.ones_like(freqs, dtype=bool)
+        s_only[i] = max(float(np.mean(psds[i, sig_m])) - float(n_est[i]), 1e-3)
+    snr_db = 10.0 * np.log10(s_only / n_est)
+    return n_est, noise_db, snr_db
+
+
+def fit_doppler_time_offset(sat: SGP4NearEarth, carrier_records, mode: str = "meteor_lrpt", allow_fallback: bool = True):
     """Fit (dt_off, df_osc) locking recording start time to UTC."""
-    # Filter clean 72 ksym/s carrier measurements using iq^2 (verified against iq^4 when strong)
-    valid = [r for r in carrier_records if 71900.0 <= r[4] <= 72100.0]
+    mode = (mode or "meteor_lrpt").strip().lower()
+    if mode == "meteor_lrpt":
+        valid = [r for r in carrier_records if 71900.0 <= r[4] <= 72100.0]
+    elif mode == "noaa_apt":
+        valid = [r for r in carrier_records if r[3] >= 6.0]
+    else:
+        valid = []
+
+    if mode == "generic_nb" or len(valid) < 5:
+        if allow_fallback:
+            return {
+                "ts": np.array([], dtype=float),
+                "f_iq2": np.array([], dtype=float),
+                "f_iq4": np.array([], dtype=float),
+                "snr4": np.array([], dtype=float),
+                "dt_off_s": 0.0,
+                "df_osc_hz": 0.0,
+                "rms_hz": None,
+                "iq2_iq4_diff_rms_hz": float("nan"),
+                "n_points": len(valid),
+                "n_strong_iq4": 0,
+                "doppler_locked": False,
+            }
+        raise ValueError("Insufficient carrier detections in recording to lock Doppler.")
+
     ts = np.array([r[0] for r in valid], dtype=float)
     f_iq2 = np.array([r[1] for r in valid], dtype=float)
     f_iq4 = np.array([r[2] for r in valid], dtype=float)
     snr4 = np.array([r[3] for r in valid], dtype=float)
 
-    # Prefer iq^2 as primary (locks cleanly even down at t=30..45, 540 s where iq^4 is weak)
-    # Cross-check rms difference where iq^4 is strong (snr4 >= 10)
     strong = snr4 >= 10.0
-    iq2_iq4_diff_rms = float(np.sqrt(np.mean((f_iq2[strong] - f_iq4[strong]) ** 2))) if np.any(strong) else float("nan")
+    if mode == "meteor_lrpt" and np.any(strong):
+        iq2_iq4_diff_rms = float(np.sqrt(np.mean((f_iq2[strong] - f_iq4[strong]) ** 2)))
+    else:
+        iq2_iq4_diff_rms = float("nan")
 
-    def eval_offset(dt_off):
-        dops = np.array([
-            sat.az_el_range_doppler(
-                NOMINAL_FILE_TS_UTC + datetime.timedelta(seconds=float(t + dt_off)),
-                OBS_LAT_DEG, OBS_LON_DEG, OBS_ALT_KM, CENTER_FREQ_HZ,
-            )[3]
-            for t in ts
-        ])
-        df = float(np.mean(f_iq2 - dops))
-        rms = float(np.sqrt(np.mean((f_iq2 - dops - df) ** 2)))
-        return rms, df, dops
+    def make_eval(t_arr, f_arr):
+        def eval_offset(dt_off):
+            dops = np.array([
+                sat.az_el_range_doppler(
+                    NOMINAL_FILE_TS_UTC + datetime.timedelta(seconds=float(t + dt_off)),
+                    OBS_LAT_DEG, OBS_LON_DEG, OBS_ALT_KM, CENTER_FREQ_HZ,
+                )[3]
+                for t in t_arr
+            ])
+            df = float(np.mean(f_arr - dops))
+            rms = float(np.sqrt(np.mean((f_arr - dops - df) ** 2)))
+            return rms, df, dops
+        return eval_offset
+
+    eval_offset = make_eval(ts, f_iq2)
 
     # Coarse grid search (-600..+600 s, 1 s step)
     best = (1e18, 0.0, 0.0)
@@ -472,6 +743,25 @@ def fit_doppler_time_offset(sat: SGP4NearEarth, carrier_records):
             best_fine = (rms, float(dt_off), df)
 
     rms, dt_off, df_osc = best_fine
+
+    # Single outlier-rejection pass for FM carrier peak detection (NOAA APT)
+    if mode == "noaa_apt" and len(ts) >= 8:
+        _, df0, dops0 = eval_offset(dt_off)
+        resid = f_iq2 - dops0 - df0
+        mad = float(np.median(np.abs(resid - np.median(resid))))
+        keep = np.abs(resid) <= max(350.0, 3.0 * 1.4826 * mad)
+        if int(np.sum(keep)) >= 5 and int(np.sum(keep)) < len(ts):
+            ts, f_iq2, f_iq4, snr4 = ts[keep], f_iq2[keep], f_iq4[keep], snr4[keep]
+            strong = snr4 >= 10.0
+            eval_offset = make_eval(ts, f_iq2)
+            c_off = dt_off
+            best_fine = (1e18, c_off, df_osc)
+            for dt_cand in np.linspace(c_off - 5.0, c_off + 5.0, 1001):
+                r_c, df_c, _ = eval_offset(dt_cand)
+                if r_c < best_fine[0]:
+                    best_fine = (r_c, float(dt_cand), df_c)
+            rms, dt_off, df_osc = best_fine
+
     return {
         "ts": ts,
         "f_iq2": f_iq2,
@@ -481,8 +771,9 @@ def fit_doppler_time_offset(sat: SGP4NearEarth, carrier_records):
         "df_osc_hz": df_osc,
         "rms_hz": rms,
         "iq2_iq4_diff_rms_hz": iq2_iq4_diff_rms,
-        "n_points": len(valid),
+        "n_points": len(ts),
         "n_strong_iq4": int(np.sum(strong)),
+        "doppler_locked": True,
     }
 
 
@@ -679,14 +970,6 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def parse_filename_utc(filename: str) -> datetime.datetime:
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})", os.path.basename(filename))
-    if not m:
-        raise ValueError(f"Could not parse UTC timestamp YYYY-MM-DD_HH-MM-SS from filename: {filename}")
-    y, mo, d, h, mi, s = [int(x) for x in m.groups()]
-    return datetime.datetime(y, mo, d, h, mi, s, tzinfo=datetime.timezone.utc)
-
-
 def _load_config(config_path: str) -> dict:
     if not config_path or not os.path.isfile(config_path):
         return {}

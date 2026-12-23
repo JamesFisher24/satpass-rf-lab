@@ -6,8 +6,9 @@ A lightweight, local Three.js web app (no build step or CDN required) for analyz
 
 - **Multi-Location Site Switcher (`sites/`)**: Add and switch between any number of stations right from the header — choose **OpenStreetMap 3D** (worldwide, no extra packages), **Flat Ground** (instant, offline), or **USGS 3DEP LiDAR + FEMA** (US high-resolution point clouds).
 - **3D Obstruction & Fresnel Analysis**: Extruded buildings, tree canopy point clouds, 360° horizon curtain, live raycasted line-of-sight & 0.6× First Fresnel Zone hit markers, and color-mapped orbital pass arcs.
-- **5 Antenna Models & Auto-Fit Tuning Lab**: Compare **Crossed Turnstile** (with optional λ/4 reflector), **120° V-Dipole**, **QFH**, **Horizontal Dipole**, and **Vertical Dipole** radiation lobes and ground-bounce nulls directly against measured pass data.
-- **Synchronized 2D Charts, `ft / m` Toggle & 72h Predictor**: Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar skyplot, A/B matched-elevation pass comparison, Imperial/Metric (`ft / m`) unit toggle, and 72-hour upcoming pass previews in 3D.
+- **5 Antenna Models & Auto-Fit Tuning Lab**: Compare **Crossed Turnstile** (with optional λ/4 reflector), **120° V-Dipole**, **QFH**, **Horizontal Dipole**, and **Vertical Dipole** radiation lobes and ground-bounce nulls directly against measured pass data — and **Save to Site** to persist each station's default antenna setup.
+- **Multi-Format IQ Support & 3 Signal Modes**: Analyze SatDump `.ziq` (`int8`/`int16`/`float32`, zstd or raw) and 2-channel `.wav` I/Q recordings (PCM or IEEE float from SDR++, SDR#, GQRX, Airspy) with **METEOR LRPT**, **NOAA APT**, and **Generic / Filename UTC** modes.
+- **Synchronized 2D Charts, Horizon Export, `ft / m` Toggle & 72h Predictor**: Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar skyplot, A/B matched-elevation pass comparison, 1-click **360° horizon mask export** (CSV / Gpredict & SatDump `.txt`), Imperial/Metric (`ft / m`) unit toggle, and 72-hour upcoming pass previews in 3D.
 
 ## Screenshots
 
@@ -82,12 +83,21 @@ To default to a legacy `local/` folder at startup (while still keeping the Site 
 python3 satpass_lab.py --local
 ```
 
-## Analyzing SatDump `.ziq` Recordings
+## Analyzing IQ Recordings (`.ziq` & `.wav`)
 
-SatDump ZIQ v1 (`zstd`-compressed `int8` I/Q) files named with a UTC timestamp (`YYYY-MM-DD_HH-MM-SS_*.ziq`) can be processed two ways:
+SatPass RF Lab reads recordings directly in place (no copying of multi-GB files):
 
-1. **From the Web UI**: Select your active site, click **+ Pass**, choose a `.ziq` file, fetch or paste a TLE, and click **Run Doppler Lock & Load**. The server fits UTC time offset and LO drift via carrier Doppler recovery, bakes a 96-bin waterfall, and saves the pass under that site.
-2. **From the CLI** (exports CSV + 4-panel PNG summary):
+- **Formats**: SatDump `.ziq` v1 (`int8`, `int16`, or `float32`; `zstd`-compressed or uncompressed) and standard 2-channel `.wav` I/Q (PCM 8/16/32-bit or IEEE `float32` from SDR++, SDR#, GQRX, and Airspy).
+- **Signal Modes**:
+  - **METEOR LRPT (72k QPSK)**: `iq²` / `iq⁴` carrier recovery and Doppler lock (±30 kHz).
+  - **NOAA APT (FM Carrier)**: FM carrier peak Doppler lock (±18 kHz).
+  - **Generic / Filename UTC (No Lock)**: Uses the recording timestamp without requiring a carrier lock (±25 kHz). Falls back gracefully if fewer than 5 carrier points are detected.
+- **Timestamp Formats**: Automatically parses UTC timestamps from SatDump (`YYYY-MM-DD_HH-MM-SS`), SDR++ (`HH-MM-SS_DD-MM-YYYY`), and SDR#/GQRX (`YYYYMMDD_HHMMSS[Z]`), plus an optional **Start UTC Override** in the modal.
+
+1. **From the Web UI**: Select your active site, click **+ Pass**, optionally save your external **Recordings Folder** (persisted in gitignored `studio_settings.json`), choose a `.ziq` or `.wav` recording, select the signal mode, fetch or paste a TLE, and run analysis.
+2. **Exporting a Horizon Mask**: Open **Layers ▾** in the header and choose **Export Horizon CSV** or **Export Horizon Mask (.txt)** (`az el` format for Gpredict, SatDump, and Look4Sat).
+3. **Per-Site Antenna Defaults**: Tune your antenna in the **Tuning Lab** and click **Save to Site** to persist that setup in the site's `site_3d.json`.
+4. **From the CLI** (exports CSV + 4-panel PNG summary):
 
 ```bash
 python3 analyze_pass.py \
