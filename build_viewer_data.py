@@ -25,7 +25,7 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from analyze_turnstile_pass import SGP4NearEarth, TLE_LINE1, TLE_LINE2, parse_tle
+from analyze_pass import SGP4NearEarth, TLE_LINE1, TLE_LINE2, parse_tle
 
 OUT_SITE_JSON = os.path.join(ROOT_DIR, "sites", "demo_suburban", "site_3d.json")
 OUT_PASS_JSON = os.path.join(ROOT_DIR, "sites", "demo_suburban", "passes", "demo_meteor_m2-3.json")
@@ -683,7 +683,7 @@ def build_demo_site_and_pass(out_site_json=OUT_SITE_JSON, out_pass_json=OUT_PASS
 
 def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lon_deg,
                ant_agl_ft=DEFAULT_ANT_AGL_FT, freq_hz=DEFAULT_FREQ_HZ,
-               shed_exclude_ft=15.0, anonymize=False, max_tree_pts=22000, round_coords=None):
+               mast_clear_ft=10.0, anonymize=False, max_tree_pts=22000, round_coords=None):
     from analyze_site_obstructions import (
         join_buildings_with_lidar,
         load_fema_buildings,
@@ -730,18 +730,18 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
             f"and {int(np.sum(m_veg_inf)):,} tree pts via FEMA footprints"
         )
 
-    # Include all vegetation & buildings around the mast (skipping tiny 5 ft mast clearance).
-    mast_clear_ft = 5.0
+    # Include all vegetation & buildings around the mast (skipping immediate mast clearance).
+    veg_clear_ft = 5.0
     az_all = np.degrees(np.arctan2(e, n)) % 360.0
     el_all_pts = np.degrees(np.arctan2(z - z_ant, np.maximum(r, 0.1)))
     lam_ft = (299792458.0 / freq_hz) * M2FT
     r_f1_pts = np.sqrt(lam_ft * np.maximum(r, 0.1))
     f1_all_pts = np.degrees(np.arctan2(z - z_ant + 0.6 * r_f1_pts, np.maximum(r, 0.1)))
 
-    bldg_clear_ft = max(10.0, float(shed_exclude_ft))
+    bldg_clear_ft = max(10.0, float(mast_clear_ft))
     m_hz_bldg = (r >= bldg_clear_ft) & (c == 6)
     m_hz_all = m_hz_bldg | (
-        (r >= mast_clear_ft) & (np.isin(c, [3, 4, 5]) | ((c == 1) & (h_agl > 8.0)))
+        (r >= veg_clear_ft) & (np.isin(c, [3, 4, 5]) | ((c == 1) & (h_agl > 8.0)))
     )
 
     def bin_horizon(mask):
@@ -791,7 +791,7 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
         })
 
     veg_mask = np.isin(c, [3, 4, 5]) | ((c == 1) & (h_agl > 8.0))
-    m_ext = veg_mask & (r >= mast_clear_ft) & (r <= 360.0) & (h_agl > 3.5)
+    m_ext = veg_mask & (r >= veg_clear_ft) & (r <= 360.0) & (h_agl > 3.5)
 
     trees_ext = downsample_veg(e[m_ext], n[m_ext], h_agl[m_ext], max_pts=max_tree_pts, seed=42)
     terrain = build_terrain_grid(e, n, z, c, z_ground, half_extent=360.0, grid_n=57)
@@ -829,8 +829,8 @@ def build_site(ept_dir, fema_json, out_site_json, site_name, ant_lat_deg, ant_lo
 
 def build_pass(ziq_path, pass_csv, site_json, out_pass_json, label=None, tag="Baseline", notes="",
                lo_offset_hz=0.0):
-    import analyze_turnstile_pass as atp
-    from turnstile_studio import build_waterfall_b64, sanitize_pass_id
+    import analyze_pass as atp
+    from satpass_lab import build_waterfall_b64, sanitize_pass_id
 
     os.makedirs(os.path.dirname(os.path.abspath(out_pass_json)), exist_ok=True)
     with open(site_json, encoding="utf-8") as f:
@@ -1007,7 +1007,7 @@ def main():
     elif args.site_only:
         ept_dir = args.ept_dir or cfg.get("ept_dir", os.path.join(ROOT_DIR, "local", "ept_nodes"))
         fema_json = args.fema_json or cfg.get("fema_json", os.path.join(ROOT_DIR, "local", "fema_structures.json"))
-        shed_excl = float(cfg.get("shed_exclude_ft", 15.0))
+        mast_clr = float(cfg.get("mast_clear_ft", cfg.get("shed_exclude_ft", 10.0)))
         build_site(
             ept_dir=ept_dir,
             fema_json=fema_json,
@@ -1017,7 +1017,7 @@ def main():
             ant_lon_deg=lon_deg,
             ant_agl_ft=ant_agl,
             freq_hz=freq_hz,
-            shed_exclude_ft=shed_excl,
+            mast_clear_ft=mast_clr,
             anonymize=args.anonymize,
             max_tree_pts=args.max_tree_pts,
             round_coords=args.round_coords,

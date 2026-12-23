@@ -11,10 +11,10 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-import analyze_turnstile_pass as atp
+import analyze_pass as atp
 import build_viewer_data as bvd
 import fetch_site_data as fsd
-import turnstile_studio as ts
+import satpass_lab as ts
 
 
 class _DummySocket:
@@ -266,7 +266,7 @@ class TestStudioServerAPI(unittest.TestCase):
 
     def test_path_traversal_rejected(self):
         for bad_path in [
-            "/api/pass/..%2Fturnstile_studio.py",
+            "/api/pass/..%2Fsatpass_lab.py",
             "/api/pass/a/b",
             "/api/site?site=..%2Flocal",
             "/api/passes?site=a/b",

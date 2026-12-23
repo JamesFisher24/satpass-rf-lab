@@ -28,7 +28,7 @@ import numpy as np
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
-from analyze_turnstile_pass import SGP4NearEarth, TLE_LINE1, TLE_LINE2, parse_tle
+from analyze_pass import SGP4NearEarth, TLE_LINE1, TLE_LINE2, parse_tle
 
 # ---------------------------------------------------------------------------
 # Paths & Constants (override via CLI flags or site_config.json)
@@ -53,7 +53,7 @@ LAMBDA_FT = LAMBDA_M * M2FT
 
 R_EARTH_3857 = 6378137.0
 MAX_RADIUS_FT = 500.0
-SHED_EXCLUDE_FT = 15.0                             # exclude immediate structure/canopy from distant horizon
+MAST_CLEAR_FT = 10.0                               # exclude immediate mast from distant horizon
 
 
 # ---------------------------------------------------------------------------
@@ -157,8 +157,8 @@ def compute_horizon_profile(e, n, z, c, z_ground, z_ant):
     dz = z - z_ant
     h_agl = z - z_ground
 
-    # External horizon excludes immediate shed/overhead canopy within SHED_EXCLUDE_FT
-    ext = r >= SHED_EXCLUDE_FT
+    # External horizon excludes immediate mast within MAST_CLEAR_FT
+    ext = r >= MAST_CLEAR_FT
     el_los = np.degrees(np.arctan2(dz, r))
     # Far-field satellite 0.6x First Fresnel Zone clearance
     r_f1 = np.sqrt(LAMBDA_FT * np.maximum(r, 0.1))
@@ -445,13 +445,14 @@ def make_plot(e, n, z, c, z_ground, bldgs_joined, horizon, sat, immediate_canopy
                     bbox=dict(boxstyle="round,pad=0.1", facecolor="#3e2723", edgecolor="none", alpha=0.65),
                 )
 
-    # Key pass azimuth rays
+    # Key pass azimuth rays derived dynamically from the pass trajectory
+    peak_idx = int(np.argmax(sat["snr_db"]))
+    tca_idx = sat["tca_idx"]
     rays = [
-        (142.0, "Start 142°", "#1f77b4", "--"),
-        (102.0, "Peak 102°", "#00a152", "-"),
-        (69.0, "TCA 69°", "#424242", "--"),
-        (28.0, "Drop 28°", "#d32f2f", "-."),
-        (13.0, "Lost 13°", "#b71c1c", ":"),
+        (float(sat["az_deg"][0]),        f"Start {sat['az_deg'][0]:.0f}°",      "#1f77b4", "--"),
+        (float(sat["az_deg"][peak_idx]), f"Peak {sat['az_deg'][peak_idx]:.0f}°","#00a152", "-"),
+        (float(sat["az_deg"][tca_idx]),  f"TCA {sat['az_deg'][tca_idx]:.0f}°",  "#424242", "--"),
+        (float(sat["az_deg"][-1]),       f"End {sat['az_deg'][-1]:.0f}°",       "#d32f2f", ":"),
     ]
     for raz, rlbl, rcol, rls in rays:
         rr = np.radians(raz)
@@ -463,28 +464,27 @@ def make_plot(e, n, z, c, z_ground, bldgs_joined, horizon, sat, immediate_canopy
             bbox=dict(boxstyle="round,pad=0.12", facecolor="white", edgecolor=rcol, alpha=0.88),
         )
 
-    ax1.scatter([0], [0], marker="*", s=180, color="red", edgecolor="black", lw=0.7, zorder=7, label="Antenna (10 ft AGL)")
+    ax1.scatter([0], [0], marker="*", s=180, color="red", edgecolor="black", lw=0.7, zorder=7, label=f"Antenna ({ANT_AGL_FT:.0f} ft AGL)")
     ax1.set_xlim(-map_half, map_half)
     ax1.set_ylim(-map_half, map_half)
     ax1.set_aspect("equal")
     ax1.set_xlabel("East from Antenna (ft)")
     ax1.set_ylabel("North from Antenna (ft)")
-    ax1.set_title("1. Top-Down Site Map (2022 LiDAR + FEMA Buildings)", fontweight="bold")
+    ax1.set_title("1. Top-Down Site Map (LiDAR + Building Footprints)", fontweight="bold")
     ax1.grid(True, alpha=0.25)
     ax1.legend(loc="lower left", fontsize=7.5, framealpha=0.92)
 
-    # --- Panel 2: Pass Sector Horizon Profile (Az 0..160°) ---
+    # --- Panel 2: Full 360° Horizon Profile ---
     ax2 = fig.add_subplot(2, 2, 2)
     az_h = horizon["az_deg"]
-    sel = az_h <= 160
-    ax2.fill_between(az_h[sel], 0, horizon["all_el_deg"][sel], color="#4caf50", alpha=0.35, label="Trees + Buildings LOS (r > 15 ft)")
-    ax2.plot(az_h[sel], horizon["all_el_deg"][sel], color="#2e7d32", lw=1.2)
-    ax2.fill_between(az_h[sel], 0, horizon["bldg_el_deg"][sel], color="#795548", alpha=0.65, label="Buildings Only LOS (Class 6, year-round)")
-    ax2.plot(az_h[sel], horizon["bldg_el_deg"][sel], color="#3e2723", lw=1.3)
-    ax2.plot(az_h[sel], horizon["bldg_f1_el_deg"][sel], color="#3e2723", ls="--", lw=1.1, label="Buildings + 0.6× Fresnel (137.9 MHz)")
-    ax2.plot(az_h[sel], horizon["all_f1_el_deg"][sel], color="#1b5e20", ls=":", lw=1.2, label="Trees + Bldg + 0.6× Fresnel")
+    ax2.fill_between(az_h, 0, horizon["all_el_deg"], color="#4caf50", alpha=0.35, label="Trees + Buildings LOS")
+    ax2.plot(az_h, horizon["all_el_deg"], color="#2e7d32", lw=1.2)
+    ax2.fill_between(az_h, 0, horizon["bldg_el_deg"], color="#795548", alpha=0.65, label="Buildings Only LOS")
+    ax2.plot(az_h, horizon["bldg_el_deg"], color="#3e2723", lw=1.3)
+    ax2.plot(az_h, horizon["bldg_f1_el_deg"], color="#3e2723", ls="--", lw=1.1, label=f"Buildings + 0.6× Fresnel ({FREQ_HZ/1e6:.1f} MHz)")
+    ax2.plot(az_h, horizon["all_f1_el_deg"], color="#1b5e20", ls=":", lw=1.2, label="Trees + Bldg + 0.6× Fresnel")
 
-    # METEOR M2-3 track colored by RelGain_dB
+    # Satellite track colored by RelGain_dB
     rel_s = smooth_median(sat["rel_gain_db"], 2)
     pts = np.array([sat["az_deg"], sat["el_deg"]]).T.reshape(-1, 1, 2)
     segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
@@ -495,24 +495,18 @@ def make_plot(e, n, z, c, z_ground, bldgs_joined, horizon, sat, immediate_canopy
     cbar2 = fig.colorbar(lc, ax=ax2, shrink=0.84, pad=0.02)
     cbar2.set_label("RelGain (dB)", fontsize=8.5)
 
-    # Mark Peak, TCA, Drop, Lost
-    peak_idx = int(np.argmax(sat["snr_db"]))
-    tca_idx = sat["tca_idx"]
     ax2.scatter(sat["az_deg"][peak_idx], sat["el_deg"][peak_idx], marker="D", s=60, color="#00e676", edgecolor="black", lw=0.7, zorder=6)
     ax2.annotate(f"Peak\nAz {sat['az_deg'][peak_idx]:.0f}°", xy=(sat["az_deg"][peak_idx], sat["el_deg"][peak_idx]),
-                 xytext=(108, 43), fontsize=7.2, fontweight="bold", color="#1b5e20", ha="center",
+                 xytext=(sat["az_deg"][peak_idx], min(54.0, sat["el_deg"][peak_idx] + 8.0)), fontsize=7.2, fontweight="bold", color="#1b5e20", ha="center",
                  arrowprops=dict(arrowstyle="->", color="#1b5e20", lw=0.9))
     ax2.scatter(sat["az_deg"][tca_idx], sat["el_deg"][tca_idx], marker="*", s=130, color="#ff5252", edgecolor="black", lw=0.6, zorder=6)
-    ax2.text(sat["az_deg"][tca_idx], sat["el_deg"][tca_idx] + 3.0, "TCA\n40°", fontsize=7.0, ha="center", color="#b71c1c", fontweight="bold")
-    ax2.annotate("NNE Collapse\nAz 13°–28°", xy=(22, 27), xytext=(22, 46),
-                 fontsize=7.2, fontweight="bold", color="#b71c1c", ha="center",
-                 arrowprops=dict(arrowstyle="->", color="#b71c1c", lw=0.9))
+    ax2.text(sat["az_deg"][tca_idx], min(55.0, sat["el_deg"][tca_idx] + 3.5), f"TCA\n{sat['el_deg'][tca_idx]:.0f}°", fontsize=7.0, ha="center", color="#b71c1c", fontweight="bold")
 
-    ax2.set_xlim(0, 160)
-    ax2.set_ylim(0, 58)
-    ax2.set_xlabel("Azimuth (deg, 0°=N, 90°=E, 180°=S)")
+    ax2.set_xlim(0, 360)
+    ax2.set_ylim(0, max(58.0, float(np.max(sat["el_deg"])) + 12.0))
+    ax2.set_xlabel("Azimuth (deg, 0°=N, 90°=E, 180°=S, 270°=W)")
     ax2.set_ylabel("Elevation Angle (deg)")
-    ax2.set_title("2. Pass Sector Horizon vs METEOR M2-3 Track (r > 15 ft)", fontweight="bold")
+    ax2.set_title(f"2. 360° Horizon Profile vs Satellite Track (r ≥ {MAST_CLEAR_FT:.0f} ft)", fontweight="bold")
     ax2.grid(True, alpha=0.3)
     ax2.legend(loc="upper right", fontsize=6.9, framealpha=0.92)
 
@@ -524,7 +518,7 @@ def make_plot(e, n, z, c, z_ground, bldgs_joined, horizon, sat, immediate_canopy
     th_h = np.radians(np.append(az_h, 360))
     r_all_h = 90.0 - np.append(horizon["all_el_deg"], horizon["all_el_deg"][0])
     r_bldg_h = 90.0 - np.append(horizon["bldg_el_deg"], horizon["bldg_el_deg"][0])
-    ax3.fill_between(th_h, r_all_h, 90.0, color="#4caf50", alpha=0.33, label="Trees + Bldg LOS (r > 15 ft)")
+    ax3.fill_between(th_h, r_all_h, 90.0, color="#4caf50", alpha=0.33, label="Trees + Bldg LOS")
     ax3.plot(th_h, r_all_h, color="#2e7d32", lw=0.9)
     ax3.fill_between(th_h, r_bldg_h, 90.0, color="#795548", alpha=0.62, label="Buildings Only LOS")
     ax3.plot(th_h, r_bldg_h, color="#3e2723", lw=1.0)
@@ -544,59 +538,54 @@ def make_plot(e, n, z, c, z_ground, bldgs_joined, horizon, sat, immediate_canopy
     ax3.set_yticklabels(["90°", "60°", "30°", "0°"], fontsize=8)
     ax3.set_rlabel_position(225)
     ax3.grid(True, alpha=0.35)
-    ax3.set_title("3. 360° Polar Skyplot with 2022 LiDAR Horizon Mask", fontweight="bold", pad=16)
+    ax3.set_title("3. 360° Polar Skyplot with LiDAR Horizon Mask", fontweight="bold", pad=16)
     ax3.legend(loc="lower left", bbox_to_anchor=(-0.22, -0.11), fontsize=7.3, framealpha=0.92)
-    ax3.text(
-        0.5, -0.17,
-        f"Note: overhead tree canopy directly above shed (r ≤ 15 ft) reaches {immediate_canopy_max_ft:.0f} ft AGL (excluded from horizon mask).",
-        transform=ax3.transAxes, fontsize=6.9, ha="center", color="#444444", style="italic",
-    )
 
-    # --- Panel 4: Measured Gain vs h=10 ft (1.40 λ) Ground-Bounce Model ---
+    # --- Panel 4: Measured Gain vs Ground-Bounce Model ---
     ax4 = fig.add_subplot(2, 2, 4)
     asc = np.arange(len(sat["sec"])) <= tca_idx
     desc = np.arange(len(sat["sec"])) >= tca_idx
     el_s = sat["el_deg"]
 
-    # Check Fresnel blockage along track
+    # Check obstruction along track
     az_idx = np.floor(sat["az_deg"]).astype(int) % 360
     bldg_blocked = el_s < horizon["bldg_el_deg"][az_idx]
-    bldg_f1_blocked = el_s < horizon["bldg_f1_el_deg"][az_idx]
     veg_blocked = el_s < horizon["all_el_deg"][az_idx]
 
     ax4.plot(el_s[asc], sat["rel_gain_db"][asc], color="#9ecae1", lw=0.7, alpha=0.5)
-    ax4.plot(el_s[asc], rel_s[asc], color="#1f77b4", lw=2.2, label="Measured Asc. (SE→E)")
+    ax4.plot(el_s[asc], rel_s[asc], color="#1f77b4", lw=2.2, label="Measured Ascending")
     ax4.plot(el_s[desc], sat["rel_gain_db"][desc], color="#fcae91", lw=0.7, alpha=0.5)
-    ax4.plot(el_s[desc], rel_s[desc], color="#d62728", lw=2.2, label="Measured Desc. (ENE→NNE)")
+    ax4.plot(el_s[desc], rel_s[desc], color="#d62728", lw=2.2, label="Measured Descending")
 
-    # Highlight points where building LOS or Fresnel blocks the satellite
     if np.any(bldg_blocked & desc):
         ax4.scatter(el_s[bldg_blocked & desc], rel_s[bldg_blocked & desc], s=14, color="#3e2723", zorder=5, label="Desc. blocked by Bldg LOS")
     if np.any(veg_blocked & desc):
-        ax4.scatter(el_s[veg_blocked & desc], rel_s[veg_blocked & desc] - 0.0, s=10, marker="x", color="#2e7d32", alpha=0.7, zorder=4, label="Desc. behind Tree/Bldg LOS")
+        ax4.scatter(el_s[veg_blocked & desc], rel_s[veg_blocked & desc], s=10, marker="x", color="#2e7d32", alpha=0.7, zorder=4, label="Desc. behind Tree/Bldg LOS")
 
-    el_grid = np.linspace(1.0, 45.0, 500)
+    el_max_plot = max(45.0, float(np.max(el_s)) + 4.0)
+    el_grid = np.linspace(1.0, el_max_plot, 500)
     h_lam, fs_rhcp, pec_pat, soil_pat = ground_bounce_models(el_grid, ANT_AGL_FT)
 
-    # Anchor ground-bounce models to peak of ascending lobe around El=30..36°
     anchor_val = float(np.percentile(rel_s[asc], 95))
     soil_db = 20.0 * np.log10(np.maximum(soil_pat, 1e-4))
-    soil_db = soil_db - np.max(soil_db[(el_grid >= 25) & (el_grid <= 40)]) + anchor_val
+    soil_db = soil_db - np.max(soil_db[(el_grid >= 20) & (el_grid <= min(45, el_max_plot))]) + anchor_val
     pec_db = 20.0 * np.log10(np.maximum(pec_pat, 1e-4))
-    pec_db = np.clip(pec_db - np.max(pec_db[(el_grid >= 25) & (el_grid <= 40)]) + anchor_val, -10.0, 22.0)
+    pec_db = np.clip(pec_db - np.max(pec_db[(el_grid >= 20) & (el_grid <= min(45, el_max_plot))]) + anchor_val, -10.0, 22.0)
 
-    ax4.plot(el_grid, soil_db, color="#ff7f0e", lw=2.0, ls="-", label=f"No-refl. winter soil (h={ANT_AGL_FT:.0f}ft = {h_lam:.2f}λ)")
+    ax4.plot(el_grid, soil_db, color="#ff7f0e", lw=2.0, ls="-", label=f"No-refl. avg soil (h={ANT_AGL_FT:.0f}ft = {h_lam:.2f}λ)")
     ax4.plot(el_grid, pec_db, color="#7f7f7f", lw=1.2, ls="--", label="No-refl. ideal PEC ground")
 
-    # Mark theoretical PEC lobes & nulls
-    ax4.axvline(10.3, color="#999999", ls=":", lw=0.9)
-    ax4.axvline(20.9, color="#999999", ls=":", lw=0.9)
-    ax4.axvline(32.3, color="#999999", ls=":", lw=0.9)
-    ax4.text(10.3, 20.6, "Lobe\n10.3°", fontsize=6.5, ha="center", color="#555555")
-    ax4.text(20.9, 20.6, "Null\n20.9°", fontsize=6.5, ha="center", color="#555555")
-    ax4.text(32.3, 20.6, "Lobe\n32.3°", fontsize=6.5, ha="center", color="#555555")
+    # Dynamically mark theoretical PEC lobes & nulls for configured height
+    for k in [0.5, 1.0, 1.5, 2.0]:
+        s_val = k / (2.0 * h_lam)
+        if s_val <= 1.0:
+            ang = math.degrees(math.asin(s_val))
+            if ang < el_max_plot:
+                lbl_kind = "Lobe" if k in (0.5, 1.5) else "Null"
+                ax4.axvline(ang, color="#999999", ls=":", lw=0.9)
+                ax4.text(ang, 20.6, f"{lbl_kind}\n{ang:.1f}°", fontsize=6.5, ha="center", color="#555555")
 
-    ax4.set_xlim(0, 42.5)
+    ax4.set_xlim(0, el_max_plot)
     ax4.set_ylim(-5, 22.8)
     ax4.set_xlabel("Elevation Angle (deg)")
     ax4.set_ylabel("Relative Gain Proxy: SNR + FSPL_rel (dB)")
@@ -614,7 +603,7 @@ def make_plot(e, n, z, c, z_ground, bldgs_joined, horizon, sat, immediate_canopy
 # ---------------------------------------------------------------------------
 def main():
     global EPT_DIR, FEMA_JSON, PASS_CSV, OUT_CSV, OUT_PNG
-    global SITE_NAME, ANT_LAT_DEG, ANT_LON_DEG, ANT_AGL_FT, FREQ_HZ, LAMBDA_M, LAMBDA_FT, SHED_EXCLUDE_FT
+    global SITE_NAME, ANT_LAT_DEG, ANT_LON_DEG, ANT_AGL_FT, FREQ_HZ, LAMBDA_M, LAMBDA_FT, MAST_CLEAR_FT
 
     ap = argparse.ArgumentParser(description="Analyze LiDAR/FEMA site obstructions around an antenna.")
     ap.add_argument("--config", default=None, help="Path to site_config.json")
@@ -648,7 +637,7 @@ def main():
         FREQ_HZ = args.freq_mhz * 1e6
     elif "freq_hz" in cfg:
         FREQ_HZ = float(cfg["freq_hz"])
-    SHED_EXCLUDE_FT = float(cfg.get("shed_exclude_ft", SHED_EXCLUDE_FT))
+    MAST_CLEAR_FT = float(cfg.get("mast_clear_ft", cfg.get("shed_exclude_ft", MAST_CLEAR_FT)))
     LAMBDA_M = C_MPS / FREQ_HZ
     LAMBDA_FT = LAMBDA_M * M2FT
 
@@ -659,14 +648,13 @@ def main():
     z_ground = float(np.median(z[(c == 2) & (r <= 30.0)]))
     z_ant = z_ground + ANT_AGL_FT
     print(f"Ground elevation (r<=30 ft): {z_ground:.2f} ft NAVD88 ({z_ground/M2FT:.2f} m)")
-    print(f"Antenna elevation (10 ft AGL): {z_ant:.2f} ft NAVD88 ({z_ant/M2FT:.2f} m)")
+    print(f"Antenna elevation ({ANT_AGL_FT:.1f} ft AGL): {z_ant:.2f} ft NAVD88 ({z_ant/M2FT:.2f} m)")
 
-    # Immediate overhead canopy / shed check (r <= 15 ft)
-    imm_veg = (r <= SHED_EXCLUDE_FT) & np.isin(c, [1, 4, 5]) & ((z - z_ground) > 10.0)
+    imm_veg = (r <= MAST_CLEAR_FT) & np.isin(c, [1, 4, 5]) & ((z - z_ground) > 10.0)
     imm_max = float(np.percentile(z[imm_veg] - z_ground, 98)) if np.any(imm_veg) else 0.0
-    print(f"Immediate overhead vegetation/structure (r<=15 ft, H>10 ft): {np.sum(imm_veg)} pts, p98 height={imm_max:.1f} ft AGL")
-    imm_c6 = (r <= SHED_EXCLUDE_FT) & (c == 6)
-    print(f"Class 6 (Building) pts within r<=15 ft: {np.sum(imm_c6)}")
+    print(f"Immediate mast clearance vegetation (r<={MAST_CLEAR_FT:.0f} ft, H>10 ft): {np.sum(imm_veg)} pts, p98={imm_max:.1f} ft AGL")
+    imm_c6 = (r <= MAST_CLEAR_FT) & (c == 6)
+    print(f"Class 6 (Building) pts within r<={MAST_CLEAR_FT:.0f} ft: {np.sum(imm_c6)}")
 
     horizon = compute_horizon_profile(e, n, z, c, z_ground, z_ant)
     with open(OUT_CSV, "w", newline="") as f:
@@ -706,21 +694,11 @@ def main():
             f"{b['el_max_deg']:5.1f}° | {b['el_f1_max_deg']:5.1f}°"
         )
 
-    # Check buildings specifically inside pass sector (0°..150°)
-    print("\n=== Buildings Affecting METEOR M2-3 Azimuth Sector (0°-150°) ===")
-    for b in bldgs_joined:
-        if b["el_max_deg"] >= 2.0 and (b["az_ctr_deg"] <= 155.0 or b["az_ctr_deg"] >= 350.0):
-            lbl = (b["addr"] or f"BUILD_{b['build_id']}")[:26]
-            print(
-                f"  Az_ctr={b['az_ctr_deg']:5.1f}° ({b['az_min_deg']:5.1f}°-{b['az_max_deg']:5.1f}°) | "
-                f"{lbl:26s} | dist={b['min_dist_ft']:5.1f} ft | peak={b['roof_peak_ft']:4.1f} ft | "
-                f"LOS={b['el_max_deg']:4.1f}° | F1={b['el_f1_max_deg']:4.1f}°"
-            )
-
+    # Check pass trajectory vs horizon clearance
     sat = load_and_reproject_pass(z_ant)
-    print("\n=== Pass Trajectory vs Horizon Clearance (30 s steps + collapse zone) ===")
+    print("\n=== Pass Trajectory vs Horizon Clearance (30 s steps) ===")
     print("  t(s) |   Az   |   El   | RelGain | BldgLOS | BldgF1 | AllLOS  | AllF1   | Status")
-    check_ts = list(range(0, 500, 30)) + [500, 510, 520, 530, 540, 550, 560, 570, 585]
+    check_ts = list(range(0, len(sat["sec"]), 30))
     for ts in check_ts:
         if ts >= len(sat["sec"]):
             continue
@@ -746,7 +724,7 @@ def main():
     # Print exact h=10 ft ground-bounce summary
     el_g = np.linspace(1.0, 50.0, 491)
     h_lam, _, pec_p, soil_p = ground_bounce_models(el_g, ANT_AGL_FT)
-    print(f"\n=== No-Reflector Ground-Bounce Model (h = {ANT_AGL_FT:.1f} ft = {h_lam:.3f} λ @ 137.9 MHz) ===")
+    print(f"\n=== No-Reflector Ground-Bounce Model (h = {ANT_AGL_FT:.1f} ft = {h_lam:.3f} λ @ {FREQ_HZ/1e6:.3f} MHz) ===")
     for k in [0.5, 1.0, 1.5, 2.0]:
         s = k / (2.0 * h_lam)
         if s <= 1.0:

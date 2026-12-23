@@ -129,7 +129,7 @@ def list_sites(cfg: dict) -> dict:
             items.append(_site_summary(sid, sjson, info.get("passes_dir", ""), info.get("protected", True)))
             seen.add(sid)
         except Exception as exc:
-            sys.stderr.write(f"[studio] skipping site {sid}: {exc}\n")
+            sys.stderr.write(f"[satpass] skipping site {sid}: {exc}\n")
 
     # Include directory-based sites in sites/
     if os.path.isdir(sites_dir):
@@ -144,7 +144,7 @@ def list_sites(cfg: dict) -> dict:
                 items.append(_site_summary(sid, sjson, os.path.join(sdir, "passes"), sid == DEFAULT_SITE_ID))
                 seen.add(sid)
             except Exception as exc:
-                sys.stderr.write(f"[studio] skipping site {sid}: {exc}\n")
+                sys.stderr.write(f"[satpass] skipping site {sid}: {exc}\n")
 
     if default_id not in seen and items:
         default_id = items[0]["id"]
@@ -424,7 +424,7 @@ def fetch_tle_for_sat(sat_key: str) -> dict:
 
 def predict_upcoming_passes(req: dict, site_json: str = None) -> dict:
     """Propagate upcoming satellite passes over the configured antenna site."""
-    import analyze_turnstile_pass as atp
+    import analyze_pass as atp
 
     tle_text = (req.get("tle") or "").strip() or FALLBACK_M23_TLE
     sat_name, l1, l2 = parse_tle_block(tle_text)
@@ -531,7 +531,7 @@ def predict_upcoming_passes(req: dict, site_json: str = None) -> dict:
 def analyze_new_ziq_pass(req: dict, site_json: str = None, passes_dir: str = None, ziq_dirs=None) -> dict:
     """Analyze a .ziq recording with a user-supplied TLE and save passes/<id>.json."""
     import numpy as np
-    import analyze_turnstile_pass as atp
+    import analyze_pass as atp
 
     active_site_json = site_json or SITE_JSON
     active_passes_dir = passes_dir or PASSES_DIR
@@ -686,7 +686,7 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
         return super().guess_type(path)
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"[studio] {fmt % args}\n")
+        sys.stderr.write(f"[satpass] {fmt % args}\n")
 
     def _read_json_body(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -747,7 +747,7 @@ class StudioHandler(http.server.SimpleHTTPRequestHandler):
                     with open(os.path.join(pdir, fn), encoding="utf-8") as f:
                         items.append(pass_summary(json.load(f)))
                 except Exception as exc:
-                    sys.stderr.write(f"[studio] skipping {fn}: {exc}\n")
+                    sys.stderr.write(f"[satpass] skipping {fn}: {exc}\n")
             return self._send_json({"passes": items})
 
         if path.startswith("/api/pass/"):

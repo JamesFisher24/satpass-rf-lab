@@ -1,6 +1,6 @@
 /**
- * Pure EM turnstile physics, auto-fit solver, A/B comparison, colormaps,
- * and waterfall decoding. Zero DOM or Three.js dependencies (Node-testable).
+ * Pure EM antenna physics (5 antenna types), auto-fit solver, A/B comparison,
+ * colormaps, and waterfall decoding. Zero DOM or Three.js dependencies (Node-testable).
  */
 
 export const DEG2RAD = Math.PI / 180;
@@ -319,11 +319,11 @@ export function autoFitAntenna(passes, baseParams) {
     else if (best.phaseDeg < -40) insight = "Fits LHCP better than RHCP (verify delay-line wiring sense).";
     else insight = "RHCP phasing looks healthy; residual likely from local terrain, trees, or buildings.";
   } else if (antType === "v_dipole_120") {
-    insight = `Best fit at Az ${best.azRotDeg}° and height ${best.heightFt.toFixed(1)} ft AGL.`;
+    insight = `Best orientation fit at Az ${best.azRotDeg}°.`;
   } else if (antType === "h_dipole") {
-    insight = `Best fit oriented at Az ${best.azRotDeg}° and ${best.heightFt.toFixed(1)} ft AGL.`;
+    insight = `Best orientation fit at Az ${best.azRotDeg}°.`;
   } else {
-    insight = `Best height fit at ${best.heightFt.toFixed(1)} ft AGL; residual likely from local obstructions.`;
+    insight = `Best height fit found; residual likely from local obstructions.`;
   }
 
   return {

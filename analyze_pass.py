@@ -29,7 +29,7 @@ from scipy.signal import butter, filtfilt
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 ZIQ_PATH = os.path.join(ROOT_DIR, "recording.ziq")
 OUT_CSV = os.path.join(ROOT_DIR, "pass_correlation.csv")
-OUT_PNG = os.path.join(ROOT_DIR, "turnstile_analysis.png")
+OUT_PNG = os.path.join(ROOT_DIR, "pass_analysis.png")
 
 # METEOR M2-3 TLE (NORAD 57166)
 TLE_LINE1 = "1 57166U 23091A   26354.64403669 -.00000021  00000-0  94129-5 0  9992"
@@ -513,7 +513,7 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
     fig = plt.figure(figsize=(16, 11), dpi=150)
     fig.patch.set_facecolor("white")
     fig.suptitle(
-        f"Satellite Pass Analysis — {site_name} | Turnstile Antenna @ {freq_mhz:.3f} MHz\n"
+        f"Satellite Pass Analysis — {site_name} @ {freq_mhz:.3f} MHz\n"
         f"Doppler-Locked UTC Start: {t_start.strftime('%Y-%m-%d %H:%M:%S.%f')[:-4]} UTC "
         f"(filename {fit['dt_off_s']:+.2f} s)  |  Duration: {len(t)} s  |  LO Offset: {fit['df_osc_hz']:+.0f} Hz ({fit['df_osc_hz']/freq_mhz:.1f} ppm)",
         fontsize=12.5,
@@ -538,7 +538,7 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
     stats_txt = (
         f"t_start = {t_start.strftime('%H:%M:%S.%f')[:-4]} UTC\n"
         f"Δt from filename = {fit['dt_off_s']:+.2f} s\n"
-        f"LO offset = {fit['df_osc_hz']:+.1f} Hz ({fit['df_osc_hz']/137.9:.2f} ppm)\n"
+        f"LO offset = {fit['df_osc_hz']:+.1f} Hz ({fit['df_osc_hz']/freq_mhz:.2f} ppm)\n"
         f"RMS residual = {fit['rms_hz']:.2f} Hz (N={fit['n_points']})\n"
         f"iq² vs iq⁴ RMS = {fit['iq2_iq4_diff_rms_hz']:.2f} Hz"
     )
@@ -558,38 +558,38 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
     ax2 = fig.add_subplot(2, 2, 2)
     l1, = ax2.plot(t, snr, color="#9ecae1", lw=0.8, alpha=0.85, label="In-band SNR (1 s raw)")
     l2, = ax2.plot(t, snr_s, color="#08519c", lw=2.0, label="In-band SNR (5 s median)")
-    ax2.axvspan(500, len(t) - 1, color="#ff9896", alpha=0.22, label="NNE collapse zone (t > 500 s)")
     ax2.axvline(peak_idx, color="#2ca02c", ls="--", lw=1.2, alpha=0.85)
     ax2.axvline(tca_idx, color="#555555", ls="--", lw=1.2, alpha=0.85)
+    pk_off_x = max(10, peak_idx - 108) if peak_idx > len(t) * 0.4 else min(len(t) - 60, peak_idx + 20)
     ax2.annotate(
         f"Peak\nt={peak_idx}s\nEl={el[peak_idx]:.1f}°, Az={az[peak_idx]:.0f}°\n{snr[peak_idx]:+.1f} dB",
-        xy=(peak_idx, snr_s[peak_idx]), xytext=(peak_idx - 108, 17.6),
+        xy=(peak_idx, snr_s[peak_idx]), xytext=(pk_off_x, min(20.0, float(np.max(snr_s)) + 1.0)),
         fontsize=8, color="#1b5e20", fontweight="bold",
         arrowprops=dict(arrowstyle="->", color="#2ca02c", lw=1.0),
         bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#2ca02c", alpha=0.9),
     )
     ax2.annotate(
         f"TCA\nt={tca_idx}s\nEl={el[tca_idx]:.1f}°, Az={az[tca_idx]:.0f}°",
-        xy=(tca_idx, snr_s[tca_idx]), xytext=(tca_idx + 18, 16.5),
+        xy=(tca_idx, snr_s[tca_idx]), xytext=(min(len(t) - 55, tca_idx + 18), float(np.max(snr_s)) - 0.5),
         fontsize=8, color="#333333",
         arrowprops=dict(arrowstyle="->", color="#555555", lw=1.0),
         bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#888888", alpha=0.9),
     )
 
     ax2r = ax2.twinx()
-    noise_rel = noise - np.median(noise[105:])
+    noise_rel = noise - np.median(noise)
     l3, = ax2r.plot(t, noise_rel, color="#ff7f0e", lw=1.1, alpha=0.8, label="Noise floor Δ (dB, right axis)")
     ax2r.set_ylabel("Relative Noise Floor Δ (dB)", color="#c85a00")
     ax2r.tick_params(axis="y", labelcolor="#c85a00")
-    ax2r.set_ylim(-1.5, 4.0)
+    ax2r.set_ylim(-2.0, 4.0)
 
-    ax2.set_title("2. In-Band LRPT SNR (±30 kHz, DC excluded) & Noise Floor", fontweight="bold")
+    ax2.set_title("2. In-Band SNR & Noise Floor", fontweight="bold")
     ax2.set_xlabel("Recording Elapsed Time (s)")
     ax2.set_ylabel("In-Band SNR (dB)")
     ax2.set_xlim(0, len(t) - 1)
-    ax2.set_ylim(-6, 21.5)
+    ax2.set_ylim(min(-6.0, float(np.min(snr)) - 1.5), max(21.5, float(np.max(snr)) + 3.0))
     ax2.grid(True, alpha=0.3)
-    handles = [l1, l2, l3, ax2.patches[0]]
+    handles = [l1, l2, l3]
     ax2.legend(handles=handles, labels=[h.get_label() for h in handles], loc="lower left", fontsize=7.8, framealpha=0.92)
 
     # --- Panel 3: FSPL-Normalized Relative Gain vs Elevation ---
@@ -598,18 +598,19 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
     desc = np.arange(len(t)) >= tca_idx
 
     ax3.plot(el[asc], rel_gain[asc], color="#9ecae1", lw=0.7, alpha=0.55)
-    ax3.plot(el[asc], rel_gain_s[asc], color="#1f77b4", lw=2.2, label="Ascending (SE→E, Az 142°→69°)")
+    ax3.plot(el[asc], rel_gain_s[asc], color="#1f77b4", lw=2.2, label=f"Ascending (Az {az[0]:.0f}°→{az[tca_idx]:.0f}°)")
     ax3.plot(el[desc], rel_gain[desc], color="#fcae91", lw=0.7, alpha=0.55)
-    ax3.plot(el[desc], rel_gain_s[desc], color="#d62728", lw=2.2, label="Descending (ENE→NNE, Az 69°→11°)")
-    # Overlay raw excess power check for t=0..90s to show noise-floor shift doesn't change the story
-    early = np.arange(len(t)) <= 105
-    ax3.plot(el[early], smooth_median(rel_gain_raw[early], 2), color="#17becf", lw=1.2, ls=":", label="Asc. excess S+FSPL (0–105 s check)")
+    ax3.plot(el[desc], rel_gain_s[desc], color="#d62728", lw=2.2, label=f"Descending (Az {az[tca_idx]:.0f}°→{az[-1]:.0f}°)")
+    early = np.arange(len(t)) <= min(len(t) - 1, 105)
+    ax3.plot(el[early], smooth_median(rel_gain_raw[early], 2), color="#17becf", lw=1.2, ls=":", label="Excess S+FSPL check")
 
-    # Theoretical turnstile elevation curves anchored near peak (El=34°)
-    el_grid = np.linspace(1.0, 45.0, 400)
+    # Theoretical RHCP turnstile elevation reference curves anchored near peak elevation
+    el_max = max(42.0, float(np.max(el)) + 3.0)
+    el_grid = np.linspace(1.0, el_max, 400)
     sin_el = np.sin(np.radians(el_grid))
-    anchor_el = 34.0
-    anchor_val = float(np.median(rel_gain_s[(np.abs(el - anchor_el) < 0.8) & asc]))
+    anchor_el = float(np.clip(el[peak_idx], 15.0, float(np.max(el)) - 1.0))
+    anchor_sel = np.abs(el - anchor_el) < 1.2
+    anchor_val = float(np.median(rel_gain_s[anchor_sel])) if np.any(anchor_sel) else float(np.percentile(rel_gain_s, 90))
     sin_a = math.sin(math.radians(anchor_el))
 
     def norm_curve(pattern_vals, p_anchor):
@@ -619,22 +620,18 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
     rhcp_free_a = (1.0 + sin_a) / 2.0
     rhcp_refl = rhcp_free * np.sin(0.5 * math.pi * sin_el)
     rhcp_refl_a = rhcp_free_a * math.sin(0.5 * math.pi * sin_a)
-    # Ground bounce h = 1.25 lambda (~2.7 m), no reflector; anchor to envelope peak of |sin| = 1
-    rhcp_gnd = rhcp_free * np.abs(np.sin(2.0 * math.pi * 1.25 * sin_el))
+    rhcp_gnd = rhcp_free * np.abs(np.sin(2.0 * math.pi * 1.40 * sin_el))
     rhcp_gnd_db = np.clip(norm_curve(rhcp_gnd, rhcp_free_a), -25.0, 22.0)
-    lhcp_free = (1.0 - sin_el) / 2.0
-    lhcp_free_a = (1.0 - sin_a) / 2.0
 
-    ax3.plot(el_grid, norm_curve(rhcp_free, rhcp_free_a), color="#2ca02c", ls="--", lw=1.4, label="Ideal RHCP turnstile (free space)")
+    ax3.plot(el_grid, norm_curve(rhcp_free, rhcp_free_a), color="#2ca02c", ls="--", lw=1.4, label="Ideal RHCP (free space)")
     ax3.plot(el_grid, norm_curve(rhcp_refl, rhcp_refl_a), color="#9467bd", ls="-.", lw=1.4, label="Ideal RHCP + λ/4 reflector")
-    ax3.plot(el_grid, rhcp_gnd_db, color="#8c564b", ls=":", lw=1.3, alpha=0.85, label="RHCP ground-bounce (h=1.25λ ≈ 2.7 m)")
-    ax3.plot(el_grid, np.clip(norm_curve(lhcp_free, lhcp_free_a) - 3.0, -25.0, 22.0), color="#7f7f7f", ls="--", lw=1.0, alpha=0.75, label="Reversed LHCP shape (offset -3 dB)")
+    ax3.plot(el_grid, rhcp_gnd_db, color="#8c564b", ls=":", lw=1.3, alpha=0.85, label="Ground-bounce ref (h=1.40λ)")
 
     ax3.set_title("3. FSPL-Normalized Relative Antenna Gain vs Elevation", fontweight="bold")
     ax3.set_xlabel("Elevation Angle (deg)")
     ax3.set_ylabel("Relative Gain Proxy: SNR + FSPL_rel (dB)")
-    ax3.set_xlim(0, 42.5)
-    ax3.set_ylim(-5, 21.5)
+    ax3.set_xlim(0, el_max)
+    ax3.set_ylim(min(-5.0, float(np.min(rel_gain)) - 2.0), max(21.5, float(np.max(rel_gain)) + 2.5))
     ax3.grid(True, alpha=0.3)
     ax3.legend(loc="lower right", fontsize=7.2, ncol=1, framealpha=0.92)
 
@@ -652,53 +649,16 @@ def make_plot(data: dict, fit: dict, t_start: datetime.datetime, tca_idx: int, p
     lc.set_array(rel_gain_s[:-1])
     ax4.add_collection(lc)
 
-    # Time ticks every 60 s with staggered offsets so outer SE labels do not overlap
+    # Dynamic time ticks every 60 s
     tick_secs = list(range(0, len(t), 60))
-    label_offsets = {
-        0:   (np.radians(150), 87),
-        60:  (np.radians(129), 84),
-        120: (np.radians(146), 77),
-        180: (np.radians(119), 73),
-        240: (np.radians(134), 63),
-        300: (np.radians(95),  59),
-        360: (np.radians(81),  59),
-        420: (np.radians(44),  49),
-        480: (np.radians(22),  55),
-        540: (np.radians(6),   65),
-    }
     for s in tick_secs:
-        ax4.scatter(theta[s], r[s], color="black", s=24, zorder=5)
-        if s in label_offsets:
-            lt, lr = label_offsets[s]
-            ax4.text(lt, lr, f"{s}s", fontsize=7.2, fontweight="bold", ha="center", va="center", zorder=6)
+        ax4.scatter(theta[s], r[s], color="black", s=22, zorder=5)
+        lr = min(87.0, r[s] + 5.0)
+        ax4.text(theta[s], lr, f"{s}s", fontsize=6.8, fontweight="bold", ha="center", va="center", zorder=6)
 
     # Highlight Peak and TCA
     ax4.scatter(theta[peak_idx], r[peak_idx], marker="D", s=70, color="#00e676", edgecolor="black", lw=0.8, zorder=7, label=f"Peak (Az {az[peak_idx]:.0f}°, El {el[peak_idx]:.1f}°)")
     ax4.scatter(theta[tca_idx], r[tca_idx], marker="*", s=160, color="#ff5252", edgecolor="black", lw=0.7, zorder=7, label=f"TCA (Az {az[tca_idx]:.0f}°, El {el[tca_idx]:.1f}°)")
-
-    # Annotate key anomalies (placed carefully to avoid overlap)
-    ax4.annotate(
-        f"Peak\nAz {az[peak_idx]:.0f}°\n+{rel_gain[peak_idx]:.1f} dB",
-        xy=(theta[peak_idx], r[peak_idx]), xytext=(np.radians(138), 33),
-        fontsize=7.3, fontweight="bold", color="#1b5e20", ha="center",
-        arrowprops=dict(arrowstyle="->", color="#1b5e20", lw=0.9),
-        bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#2ca02c", alpha=0.88),
-    )
-    null1_idx = int(np.argmin(rel_gain_s[150:200]) + 150)
-    ax4.annotate(
-        f"SE Null\nEl {el[null1_idx]:.0f}°",
-        xy=(theta[null1_idx], r[null1_idx]), xytext=(np.radians(160), 68),
-        fontsize=7.0, color="#0d47a1", ha="center",
-        arrowprops=dict(arrowstyle="->", color="#0d47a1", lw=0.8),
-        bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#90caf9", alpha=0.88),
-    )
-    ax4.annotate(
-        "NNE Collapse\nAz 13°–28°\n(drops to noise)",
-        xy=(theta[535], r[535]), xytext=(np.radians(335), 55),
-        fontsize=7.2, fontweight="bold", color="#b71c1c", ha="center",
-        arrowprops=dict(arrowstyle="->", color="#b71c1c", lw=0.9),
-        bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#ef9a9a", alpha=0.9),
-    )
 
     ax4.set_ylim(0, 90)
     ax4.set_yticks([0, 30, 60, 90])
@@ -802,7 +762,7 @@ def main():
     print(f"Fitted t_start UTC  : {t_start}")
     print(f"Fitted t_end   UTC  : {t_end}")
     print(f"dt_off from name    : {fit['dt_off_s']:+.2f} s")
-    print(f"LO offset (df_osc)  : {fit['df_osc_hz']:+.1f} Hz ({fit['df_osc_hz']/137.9:.2f} ppm)")
+    print(f"LO offset (df_osc)  : {fit['df_osc_hz']:+.1f} Hz ({fit['df_osc_hz']/(CENTER_FREQ_HZ/1e6):.2f} ppm)")
     print(f"RMS residual (iq^2) : {fit['rms_hz']:.2f} Hz")
     print(f"iq^2 vs iq^4 RMS    : {fit['iq2_iq4_diff_rms_hz']:.2f} Hz (N_strong={fit['n_strong_iq4']})")
 
@@ -898,7 +858,7 @@ def main():
     for t_chk in [0, 15, 30, 45, 60, 75, 90, 105, 120]:
         print(f"  t={t_chk:3d}s (El={el[t_chk]:4.1f}°, Az={az[t_chk]:5.1f}°): RelGain_SNR={rel_gain_db[t_chk]:+5.2f} dB | RawExcess={s_db_raw_shift[t_chk]:+5.2f} dB | NoiseΔ={noise_db[t_chk]-np.median(noise_db[105:]):+4.2f} dB")
 
-    print("\n=== Matched-Elevation Comparison (Ascending SE→E vs Descending ENE→NNE) ===")
+    print("\n=== Matched-Elevation Comparison (Ascending vs Descending) ===")
     print("  El   | Asc t(s)  Az°    RelGain | Desc t(s)  Az°    RelGain | Desc - Asc")
     asc_idx = np.arange(tca_idx + 1)
     desc_idx = np.arange(tca_idx, n_sec)

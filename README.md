@@ -7,7 +7,7 @@ A lightweight, local Three.js web app (no build step or CDN required) for analyz
 - **Multi-Location Site Switcher (`sites/`)**: Add and switch between any number of stations right from the header — choose **OpenStreetMap 3D** (worldwide, no extra packages), **Flat Ground** (instant, offline), or **USGS 3DEP LiDAR + FEMA** (US high-resolution point clouds).
 - **3D Obstruction & Fresnel Analysis**: Extruded buildings, tree canopy point clouds, 360° horizon curtain, live raycasted line-of-sight & 0.6× First Fresnel Zone hit markers, and color-mapped orbital pass arcs.
 - **5 Antenna Models & Auto-Fit Tuning Lab**: Compare **Crossed Turnstile** (with optional λ/4 reflector), **120° V-Dipole**, **QFH**, **Horizontal Dipole**, and **Vertical Dipole** radiation lobes and ground-bounce nulls directly against measured pass data.
-- **Synchronized 2D Charts & 72h Predictor**: Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar skyplot, A/B matched-elevation pass comparison, and 72-hour upcoming pass previews in 3D.
+- **Synchronized 2D Charts, `ft / m` Toggle & 72h Predictor**: Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar skyplot, A/B matched-elevation pass comparison, Imperial/Metric (`ft / m`) unit toggle, and 72-hour upcoming pass previews in 3D.
 
 ## Screenshots
 
@@ -29,7 +29,7 @@ Requires Python 3.10+ (and Node.js 18+ only if running the JS unit tests).
 git clone https://github.com/JamesFisher24/satpass-rf-lab.git
 cd satpass-rf-lab
 pip install -r requirements.txt
-python3 turnstile_studio.py
+python3 satpass_lab.py
 ```
 
 The server opens `http://127.0.0.1:8765` with the bundled **demo station** (`sites/demo_suburban/`, built from anonymized public-domain USGS 3DEP LiDAR + FEMA USA Structures geometry) and a **physically simulated METEOR M2-3 LRPT pass** so you can explore immediately with no external data.
@@ -79,7 +79,7 @@ python3 build_viewer_data.py --site-only \
 
 To default to a legacy `local/` folder at startup (while still keeping the Site Switcher available):
 ```bash
-python3 turnstile_studio.py --local
+python3 satpass_lab.py --local
 ```
 
 ## Analyzing SatDump `.ziq` Recordings
@@ -90,11 +90,11 @@ SatDump ZIQ v1 (`zstd`-compressed `int8` I/Q) files named with a UTC timestamp (
 2. **From the CLI** (exports CSV + 4-panel PNG summary):
 
 ```bash
-python3 analyze_turnstile_pass.py \
+python3 analyze_pass.py \
   --ziq local/2026-12-21_01-40-22_1024000SPS_137900000Hz.ziq \
   --config site_config.json \
   --out-csv local/outputs/pass_correlation.csv \
-  --out-png local/outputs/turnstile_analysis.png
+  --out-png local/outputs/pass_analysis.png
 ```
 
 ## Generating Simulated Pass Data
@@ -117,9 +117,9 @@ python3 -m unittest discover -s tests -v
 ## Project Structure
 
 ```text
-turnstile_studio.py         # Local HTTP server & multi-site REST API (/api/*)
+satpass_lab.py               # Local HTTP server & multi-site REST API (/api/*)
 fetch_site_data.py          # Stdlib fetcher for OpenStreetMap 3D (worldwide) & USGS/FEMA (US)
-analyze_turnstile_pass.py   # Self-contained SGP4 propagator & .ziq Doppler analyzer
+analyze_pass.py             # Self-contained SGP4 propagator & .ziq Doppler analyzer
 analyze_site_obstructions.py# Optional USGS LiDAR + FEMA building horizon analysis
 build_viewer_data.py        # Site/pass JSON builder (--demo, --sim-pass, --flat-site, --site-only, --pass-only)
 site_config.example.json    # Example station configuration

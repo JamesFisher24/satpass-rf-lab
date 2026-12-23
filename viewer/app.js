@@ -40,6 +40,18 @@ function fmtDb(v, digits = 1) {
   return `${v >= 0 ? "+" : ""}${v.toFixed(digits)} dB`;
 }
 
+function fmtLen(ft, digits = 1) {
+  if (!Number.isFinite(ft)) return "—";
+  if (state.unit === "m") return `${(ft / M2FT).toFixed(digits)} m`;
+  return `${ft.toFixed(digits)} ft`;
+}
+
+function fmtLenInt(ft) {
+  if (!Number.isFinite(ft)) return "—";
+  if (state.unit === "m") return `${Math.round(ft / M2FT)} m`;
+  return `${Math.round(ft)} ft`;
+}
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
@@ -70,6 +82,7 @@ function clearGroup(grp) {
 // App State
 // ---------------------------------------------------------------------------
 const state = {
+  unit: (typeof localStorage !== "undefined" && localStorage.getItem("satpass_unit") === "m") ? "m" : "ft",
   sites: [],
   activeSiteId: null,
   siteData: null,
@@ -721,7 +734,7 @@ function findExactObstructionHit(antPos, satPos) {
     const h = bHits[0];
     bestHit = {
       type: "blocked",
-      label: `${h.object.userData.building.addr} @ ${h.distance.toFixed(0)} ft`,
+      label: `${h.object.userData.building.addr} @ ${fmtLenInt(h.distance)}`,
       point: h.point.clone(),
       dist: h.distance,
     };
@@ -741,7 +754,7 @@ function findExactObstructionHit(antPos, satPos) {
       if (dPerpSq <= 16.0) {
         bestHit = {
           type: "blocked",
-          label: `Tree @ ${t.toFixed(0)} ft (${extTreeArr[i + 1].toFixed(0)} ft AGL)`,
+          label: `Tree @ ${fmtLenInt(t)} (${fmtLenInt(extTreeArr[i + 1])} AGL)`,
           point: new THREE.Vector3(extTreeArr[i], extTreeArr[i + 1], extTreeArr[i + 2]),
           dist: t,
         };
@@ -750,7 +763,7 @@ function findExactObstructionHit(antPos, satPos) {
         if (dPerpSq <= rf1 * rf1) {
           bestHit = {
             type: "fresnel",
-            label: `Fresnel: Tree @ ${t.toFixed(0)} ft`,
+            label: `Fresnel: Tree @ ${fmtLenInt(t)}`,
             point: new THREE.Vector3(extTreeArr[i], extTreeArr[i + 1], extTreeArr[i + 2]),
             dist: t,
           };
@@ -794,7 +807,7 @@ function updateModelCache() {
   updateAntennaControlVisibility();
   const freqHz = state.siteData?.site?.freq_hz || 137.9e6;
   const lamFt = (C_MPS / freqHz) * M2FT;
-  document.getElementById("lblHeight").textContent = `${state.antenna.heightFt.toFixed(1)} ft (${(state.antenna.heightFt / lamFt).toFixed(2)} λ)`;
+  document.getElementById("lblHeight").textContent = `${fmtLen(state.antenna.heightFt, state.unit === "m" ? 2 : 1)} (${(state.antenna.heightFt / lamFt).toFixed(2)} λ)`;
   const ph = state.antenna.phaseDeg;
   const polTxt = ph > 45 ? "RHCP" : ph < -45 ? "LHCP" : Math.abs(ph) < 15 ? "Linear" : "Ellip";
   document.getElementById("lblPhase").textContent = `${ph >= 0 ? "+" : ""}${ph}° (${polTxt})`;
@@ -1023,6 +1036,30 @@ async function refreshSiteList() {
   renderSiteSelector();
 }
 
+function updateSiteSubtitle() {
+  if (!state.siteData?.site) return;
+  const s = state.siteData.site;
+  const latHem = s.lat >= 0 ? "N" : "S";
+  const lonHem = s.lon >= 0 ? "E" : "W";
+  document.getElementById("siteSubtitle").textContent =
+    `${s.name} · ${Math.abs(s.lat).toFixed(4)}°${latHem}, ${Math.abs(s.lon).toFixed(4)}°${lonHem} · Ground ${fmtLenInt(s.z_ground_ft)}`;
+}
+
+function updateUnitUI() {
+  const btn = document.getElementById("unitToggleBtn");
+  if (btn) btn.textContent = state.unit;
+  const antU = document.getElementById("lblNewAntUnit");
+  const elevU = document.getElementById("lblNewElevUnit");
+  if (antU) antU.textContent = state.unit;
+  if (elevU) elevU.textContent = state.unit;
+  updateSiteSubtitle();
+  updateModelCache();
+  updateActiveSatVisuals();
+  if (selectedBldgMesh) {
+    renderBuildingTooltip(selectedBldgMesh.userData.building);
+  }
+}
+
 async function activateSite(siteId) {
   state.activeSiteId = siteId;
   state.playing = false;
@@ -1034,10 +1071,7 @@ async function activateSite(siteId) {
   if (!res.ok) throw new Error(`Failed to load site ${siteId}`);
   state.siteData = await res.json();
   const s = state.siteData.site;
-  const latHem = s.lat >= 0 ? "N" : "S";
-  const lonHem = s.lon >= 0 ? "E" : "W";
-  document.getElementById("siteSubtitle").textContent =
-    `${s.name} · ${Math.abs(s.lat).toFixed(4)}°${latHem}, ${Math.abs(s.lon).toFixed(4)}°${lonHem} · Ground ${s.z_ground_ft.toFixed(0)} ft`;
+  updateSiteSubtitle();
 
   // Sync default antenna height to site config
   state.antenna.heightFt = Number(s.default_ant_agl_ft || 10);
@@ -1288,6 +1322,17 @@ function hideTooltip() {
     selectedBldgMesh = null;
   }
 }
+function renderBuildingTooltip(b) {
+  tooltipEl.innerHTML =
+    `<span class="tt-close" id="ttCloseBtn">✕</span><strong>${escapeHtml(b.addr)}</strong>` +
+    `Peak roof: <b>${fmtLen(b.roof_peak_ft)}</b> AGL (med ${fmtLen(b.roof_med_ft)})<br>` +
+    `Min distance: <b>${fmtLen(b.min_dist_ft)}</b><br>` +
+    `Azimuth span: <b>${b.az_min.toFixed(0)}°–${b.az_max.toFixed(0)}°</b><br>` +
+    `Max LOS El: <b>${b.el_max_deg.toFixed(1)}°</b> · 0.6×F1: <b>${b.el_f1_max_deg.toFixed(1)}°</b>`;
+  tooltipEl.classList.remove("hidden");
+  document.getElementById("ttCloseBtn").onclick = hideTooltip;
+}
+
 let downPos = { x: 0, y: 0 };
 canvas.addEventListener("pointerdown", (e) => { downPos = { x: e.clientX, y: e.clientY }; });
 canvas.addEventListener("pointerup", (e) => {
@@ -1302,15 +1347,7 @@ canvas.addEventListener("pointerup", (e) => {
   if (selectedBldgMesh) selectedBldgMesh.material.color.setHex(selectedBldgMesh.userData.origColor);
   selectedBldgMesh = mesh;
   mesh.material.color.setHex(0x38bdf8);
-  const b = mesh.userData.building;
-  tooltipEl.innerHTML =
-    `<span class="tt-close" id="ttCloseBtn">✕</span><strong>${escapeHtml(b.addr)}</strong>` +
-    `Peak roof: <b>${b.roof_peak_ft.toFixed(1)} ft</b> AGL (med ${b.roof_med_ft.toFixed(1)} ft)<br>` +
-    `Min distance: <b>${b.min_dist_ft.toFixed(1)} ft</b><br>` +
-    `Azimuth span: <b>${b.az_min.toFixed(0)}°–${b.az_max.toFixed(0)}°</b><br>` +
-    `Max LOS El: <b>${b.el_max_deg.toFixed(1)}°</b> · 0.6×F1: <b>${b.el_f1_max_deg.toFixed(1)}°</b>`;
-  tooltipEl.classList.remove("hidden");
-  document.getElementById("ttCloseBtn").onclick = hideTooltip;
+  renderBuildingTooltip(mesh.userData.building);
 });
 
 // ---------------------------------------------------------------------------
@@ -1331,6 +1368,7 @@ async function loadPass(passId, makeActive = true) {
 }
 
 async function init() {
+  updateUnitUI();
   await refreshSiteList();
   if (state.activeSiteId) {
     await activateSite(state.activeSiteId);
@@ -1479,6 +1517,21 @@ function toggleDock() {
 }
 document.getElementById("collapseDockBtn").addEventListener("click", toggleDock);
 
+document.getElementById("unitToggleBtn").addEventListener("click", () => {
+  const prev = state.unit;
+  state.unit = state.unit === "ft" ? "m" : "ft";
+  if (typeof localStorage !== "undefined") localStorage.setItem("satpass_unit", state.unit);
+  // Convert values currently typed into the New Site modal so they stay physically accurate
+  const antEl = document.getElementById("newSiteAntAgl");
+  const elevEl = document.getElementById("newSiteElev");
+  if (prev !== state.unit) {
+    const scale = state.unit === "m" ? 1 / M2FT : M2FT;
+    if (antEl && antEl.value !== "") antEl.value = (Number(antEl.value) * scale).toFixed(1);
+    if (elevEl && elevEl.value !== "") elevEl.value = Math.round(Number(elevEl.value) * scale);
+  }
+  updateUnitUI();
+});
+
 document.getElementById("snapshotBtn").addEventListener("click", () => {
   renderer.render(scene, camera);
   const a = document.createElement("a");
@@ -1567,8 +1620,8 @@ document.getElementById("newSiteForm").addEventListener("submit", async (e) => {
         name: document.getElementById("newSiteName").value.trim(),
         lat: Number(document.getElementById("newSiteLat").value),
         lon: Number(document.getElementById("newSiteLon").value),
-        ant_agl_ft: Number(document.getElementById("newSiteAntAgl").value) || 10,
-        ground_elev_ft: Number(document.getElementById("newSiteElev").value) || 0,
+        ant_agl_ft: (Number(document.getElementById("newSiteAntAgl").value) || (state.unit === "m" ? 3 : 10)) * (state.unit === "m" ? M2FT : 1),
+        ground_elev_ft: (Number(document.getElementById("newSiteElev").value) || 0) * (state.unit === "m" ? M2FT : 1),
         freq_mhz: Number(document.getElementById("newSiteFreq").value) || 137.9,
         source,
         anonymize: document.getElementById("newSiteAnonymize").checked,

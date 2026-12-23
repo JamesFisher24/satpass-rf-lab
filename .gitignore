@@ -30,5 +30,6 @@ sites/*
 site_config.json
 pass_correlation.csv
 site_horizon_profile.csv
+pass_analysis.png
 turnstile_analysis.png
 site_obstruction_analysis.png

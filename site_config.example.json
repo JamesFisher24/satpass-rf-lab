@@ -1,11 +1,11 @@
 {
-  "site_name": "Demo Station (Suburban Yard)",
+  "site_name": "Sample Ground Station",
   "lat_deg": 40.0,
   "lon_deg": -88.0,
   "ground_elev_ft": 700.0,
   "ant_agl_ft": 10.0,
   "freq_hz": 137900000.0,
-  "shed_exclude_ft": 15.0,
+  "mast_clear_ft": 10.0,
   "ept_dir": "local/ept_nodes",
   "fema_json": "local/fema_structures.json"
 }
