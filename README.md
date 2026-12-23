@@ -10,17 +10,11 @@ A lightweight, local Three.js web app (no build step or CDN required) for analyz
 - **Multi-Format IQ Support & 3 Signal Modes**: Analyze SatDump `.ziq` (`int8`/`int16`/`float32`, zstd or raw) and 2-channel `.wav` I/Q recordings (PCM or IEEE float from SDR++, SDR#, GQRX, Airspy) with **METEOR LRPT**, **NOAA APT**, and **Generic / Filename UTC** modes.
 - **Synchronized 2D Charts, Horizon Export, `ft / m` Toggle & 72h Predictor**: Gain vs Elevation, SNR & Residual, 96-bin RF Waterfall + Spectrum, Horizon, Polar skyplot, A/B matched-elevation pass comparison, 1-click **360° horizon mask export** (CSV / Gpredict & SatDump `.txt`), Imperial/Metric (`ft / m`) unit toggle, and 72-hour upcoming pass previews in 3D.
 
-## Screenshots
+## Screenshot
 
-### 3D Pass Analyzer Overview
-Anonymized USGS 3DEP LiDAR neighborhood, 3D buildings & tree canopy, live ground-bounce radiation lobe, and color-mapped METEOR M2-3 orbital arc.
+Anonymized USGS 3DEP LiDAR demo station with 3D buildings & tree canopy, live ground-bounce radiation lobe, color-mapped METEOR M2-3 orbital arc, Antenna Tuning Lab + Auto-Fit, link budget, and synchronized Gain vs Elevation chart.
 
-![3D Pass Analyzer Overview](photos/pass_analyzer_3d.png)
-
-### Antenna Tuning Lab & Gain vs Elevation
-Real-time Auto-Fit, link budget, 3D tree/building LOS hit marker, and measured vs modeled ground-bounce lobes/nulls.
-
-![Antenna Tuning Lab and Gain vs Elevation](photos/tuning_lab_gain_el.png)
+![SatPass RF Lab Overview](photos/satpass_rf_lab.png)
 
 ## Quick Start
 
